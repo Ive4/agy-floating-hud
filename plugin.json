@@ -1,7 +1,7 @@
 {
   "name": "agy-floating-hud",
   "displayName": "AGY Floating HUD",
-  "description": "Always-on-top macOS Dynamic Capsule floating HUD for Antigravity Desktop: real-time session progress, live tool actions, task.md checklist percentage, multi-session tracking, and completion alerts.",
+  "description": "Cross-platform (Windows, macOS, Linux) always-on-top Dynamic Capsule floating HUD for Antigravity Desktop: native Rust overlay with real-time session progress, live tool actions, task.md checklist percentage, multi-session tracking, and completion alerts.",
   "version": "1.0.0",
   "author": {
     "name": "biTQ-m",

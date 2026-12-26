@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 ./hooks/hud_tracker.py",
+        "command": "./bin/agy-floating-hud hook",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 ./hooks/hud_tracker.py",
+        "command": "./bin/agy-floating-hud hook",
         "timeout": 5
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./hooks/hud_tracker.py",
+            "command": "./bin/agy-floating-hud hook",
             "timeout": 5
           }
         ]
@@ -29,14 +29,14 @@
     "PostInvocation": [
       {
         "type": "command",
-        "command": "python3 ./hooks/hud_tracker.py",
+        "command": "./bin/agy-floating-hud hook",
         "timeout": 5
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ./hooks/hud_tracker.py",
+        "command": "./bin/agy-floating-hud hook",
         "timeout": 5
       }
     ]

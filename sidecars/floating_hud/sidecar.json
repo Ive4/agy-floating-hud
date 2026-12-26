@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "Floating HUD",
-  "description": "Always-on-top macOS Dynamic Capsule floating HUD controller, instant conversation jump bridge, and real-time multi-session progress dashboard.",
+  "description": "Cross-platform (Windows, macOS, Linux) always-on-top Dynamic Capsule floating HUD controller, instant conversation jump bridge, and real-time multi-session progress dashboard.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

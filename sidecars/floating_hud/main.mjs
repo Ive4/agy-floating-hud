@@ -1,57 +1,40 @@
 /**
- * AGY Floating HUD sidecar server for Antigravity 2.0 Desktop.
+ * AGY Floating HUD sidecar server for Antigravity 2.0 Desktop (Windows, macOS, Linux).
  *
- * 1. Supervises the native macOS AgyFloatingHud.app Dynamic Capsule overlay.
- * 2. Provides a <5ms long-polling navigation bridge (`/api/wait-nav` + `/api/ack-nav`)
- *    so clicking any session card in the macOS floating HUD jumps Antigravity Desktop
- *    straight to that exact conversation via official `window.sidecar.ui.toggleConversation`.
- * 3. Serves the redesigned Floating HUD Control Center UI (`/` and `/bridge`).
+ * 1. Supervises the native cross-platform AGY Floating HUD overlay
+ *    (`bin/agy-floating-hud.exe` on Windows, `macos/AgyFloatingHud.app` or
+ *    `bin/agy-floating-hud` on macOS, `bin/agy-floating-hud` on Linux).
+ * 2. Provides a <1ms direct WebSocket + loopback push navigation bridge with
+ *    long-polling fallback (`/api/wait-nav` + `/api/ack-nav`) so clicking any
+ *    session card in the native floating HUD jumps Antigravity Desktop straight
+ *    to that exact conversation via `window.sidecar.ui.toggleConversation`.
+ * 3. Serves the Floating HUD Control Center UI (`/` and `/bridge`).
  */
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
+import {
+  applySettingsPatch,
+  createBridgeStatusWriter,
+  createDemandIntervalController,
+  isPidAlive,
+  normalizeSettings,
+  resolveHelperLaunchSpec,
+  resolvePluginDataDir,
+  stopProcessByPid,
+} from './platform_utils.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
 const HTML_PATH = join(__dirname, 'web', 'index.html');
-const HUD_APP = join(PLUGIN_ROOT, 'macos', 'AgyFloatingHud.app');
-const HUD_BIN = join(HUD_APP, 'Contents', 'MacOS', 'AgyFloatingHud');
 
-const DEFAULT_SETTINGS = {
-  visible: true,
-  pinnedExpanded: false,
-  soundEnabled: true,
-  autoDimIdle: true,
-  opacity: 0.94,
-  positionPreset: 'top_right',
-  maxSessionsShown: 5,
-  styleMode: 'classic',
-  theme: 'cosmos',
-  collapsedStyle: 'e05',
-  hoverMorph: 'm1',
-  hoverDelay: 0.18,
-};
-
-function resolveAppDataDir() {
-  const raw = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  if (raw) {
-    for (let d = raw; d !== dirname(d); d = dirname(d)) {
-      if (basename(d) === 'sidecar_data') {
-        return dirname(d);
-      }
-    }
-  }
-  return join(homedir(), '.gemini', 'antigravity');
-}
-
-const APP_DATA_DIR = resolveAppDataDir();
-const DATA_DIR = join(APP_DATA_DIR, 'plugin_data', 'agy-floating-hud');
+const DATA_DIR = resolvePluginDataDir(process.env, homedir(), process.platform);
 const SETTINGS_FILE = join(DATA_DIR, 'settings.json');
 const HELPER_STATUS_FILE = join(DATA_DIR, 'helper_status.json');
 const NAV_REQ_FILE = join(DATA_DIR, 'nav_request.json');
@@ -71,9 +54,23 @@ function readJsonSafe(filePath, fallback) {
 
 function writeJsonAtomic(filePath, data) {
   mkdirSync(dirname(filePath), { recursive: true });
+  const content = JSON.stringify(data, null, 2);
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  renameSync(tmp, filePath);
+  writeFileSync(tmp, content, 'utf8');
+  try {
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    if (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EACCES' || err?.code === 'EBUSY')) {
+      writeFileSync(filePath, content, 'utf8');
+      return;
+    }
+    throw err;
+  }
 }
 
 function getUiBuildTag() {
@@ -84,104 +81,20 @@ function getUiBuildTag() {
   }
 }
 
-const VALID_STYLE_MODES = ['classic', 'aurora', 'frameless'];
-const VALID_THEMES = ['smoked', 'cosmos', 'bamboo', 'sapphire', 'pewter'];
-const VALID_COLLAPSED_STYLES = ['e05', 'island', 'e01', 'e02', 'e03', 'e04', 'e06', 'e07', 'e08', 'e09', 'e10', 'capsule'];
-const VALID_HOVER_MORPHS = ['m1', 'm2', 'm3', 'm4'];
-
 function getSettings() {
   const saved = readJsonSafe(SETTINGS_FILE, {});
-  const merged = { ...DEFAULT_SETTINGS, ...(saved && typeof saved === 'object' ? saved : {}) };
-  if (merged.theme === 'pine') {
-    merged.theme = 'bamboo';
-  }
-  if (!VALID_THEMES.includes(merged.theme)) {
-    merged.theme = 'cosmos';
-  }
-  if (!VALID_STYLE_MODES.includes(merged.styleMode)) {
-    merged.styleMode = 'classic';
-  }
-  if (!VALID_COLLAPSED_STYLES.includes(merged.collapsedStyle)) {
-    merged.collapsedStyle = 'e05';
-  }
-  if (!VALID_HOVER_MORPHS.includes(merged.hoverMorph)) {
-    merged.hoverMorph = 'm1';
-  }
-  if (typeof merged.hoverDelay !== 'number' || !Number.isFinite(merged.hoverDelay)) {
-    merged.hoverDelay = 0.18;
-  } else {
-    merged.hoverDelay = Math.min(1.2, Math.max(0.05, Number(merged.hoverDelay.toFixed(2))));
-  }
-  return merged;
+  return normalizeSettings(saved, process.platform);
 }
 
 function updateSettings(patch) {
   const curr = getSettings();
-  const next = { ...curr };
-
-  if (typeof patch.visible === 'boolean') next.visible = patch.visible;
-  if (typeof patch.pinnedExpanded === 'boolean') next.pinnedExpanded = patch.pinnedExpanded;
-  if (typeof patch.soundEnabled === 'boolean') next.soundEnabled = patch.soundEnabled;
-  if (typeof patch.autoDimIdle === 'boolean') next.autoDimIdle = patch.autoDimIdle;
-  if (typeof patch.opacity === 'number' && Number.isFinite(patch.opacity)) {
-    next.opacity = Math.min(1, Math.max(0.2, Number(patch.opacity.toFixed(2))));
-  }
-  if (
-    typeof patch.positionPreset === 'string' &&
-    ['top_right', 'top_center', 'bottom_right', 'bottom_left', 'custom'].includes(patch.positionPreset)
-  ) {
-    next.positionPreset = patch.positionPreset;
-    if (patch.positionPreset !== 'custom') {
-      delete next.customTopCenterX;
-      delete next.customTopY;
-      delete next.customBottomY;
-      delete next.customVerticalMode;
-      delete next.customAnchorMode;
-      delete next.customAnchorX;
-    }
-  }
-  if (typeof patch.maxSessionsShown === 'number') {
-    next.maxSessionsShown = Math.min(8, Math.max(1, Math.round(patch.maxSessionsShown)));
-  }
-  if (typeof patch.styleMode === 'string' && VALID_STYLE_MODES.includes(patch.styleMode)) {
-    next.styleMode = patch.styleMode;
-  }
-  if (typeof patch.theme === 'string' && VALID_THEMES.includes(patch.theme)) {
-    next.theme = patch.theme;
-  }
-  if (typeof patch.collapsedStyle === 'string' && VALID_COLLAPSED_STYLES.includes(patch.collapsedStyle)) {
-    next.collapsedStyle = patch.collapsedStyle;
-  }
-  if (typeof patch.hoverMorph === 'string' && VALID_HOVER_MORPHS.includes(patch.hoverMorph)) {
-    next.hoverMorph = patch.hoverMorph;
-  }
-  if (typeof patch.hoverDelay === 'number' && Number.isFinite(patch.hoverDelay)) {
-    next.hoverDelay = Math.min(1.2, Math.max(0.05, Number(patch.hoverDelay.toFixed(2))));
-  }
-  if (typeof patch.clearedCompletedBefore === 'number') {
-    next.clearedCompletedBefore = patch.clearedCompletedBefore;
-    delete next.dismissedSessions;
-  }
-  if (patch.dismissedSessions && typeof patch.dismissedSessions === 'object') {
-    next.dismissedSessions = patch.dismissedSessions;
-  }
-
+  const next = applySettingsPatch(curr, patch, process.platform);
   writeJsonAtomic(SETTINGS_FILE, next);
   return next;
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function getHelperStatus() {
-  const installed = process.platform === 'darwin' && existsSync(HUD_BIN);
+  const installed = Boolean(resolveHelperLaunchSpec(PLUGIN_ROOT, process.platform));
   const raw = readJsonSafe(HELPER_STATUS_FILE, null);
   const pid = Number(raw?.pid || 0);
   const running = Boolean(pid && isPidAlive(pid));
@@ -197,12 +110,13 @@ function getHelperStatus() {
 }
 
 function launchHelper() {
-  if (process.platform !== 'darwin' || !existsSync(HUD_BIN)) return false;
+  const spec = resolveHelperLaunchSpec(PLUGIN_ROOT, process.platform);
+  if (!spec) return false;
   if (getHelperStatus().running) return true;
   try {
-    const child = spawn('/usr/bin/open', ['-g', '-a', HUD_APP], {
-      detached: true,
-      stdio: 'ignore',
+    const child = spawn(spec.command, spec.args, spec.options);
+    child.on('error', () => {
+      // Prevent unhandled spawn error from crashing sidecar
     });
     child.unref();
     return true;
@@ -214,11 +128,7 @@ function launchHelper() {
 function stopHelper() {
   const st = getHelperStatus();
   if (st.running && st.pid) {
-    try {
-      process.kill(st.pid, 'SIGTERM');
-    } catch {
-      // ignore
-    }
+    stopProcessByPid(st.pid, { platform: process.platform });
   }
   return true;
 }
@@ -232,6 +142,7 @@ let fastBridgePort = 0;
 const navWaiters = new Set();
 const wsClients = new Set();
 let lastClientSeenAt = 0;
+let idleDisconnectTimer = null;
 
 function encodeWsTextFrame(str) {
   const payload = Buffer.from(str, 'utf8');
@@ -302,11 +213,7 @@ function retirePreviousFastBridgeOwner() {
   const prev = readJsonSafe(FAST_BRIDGE_FILE, null);
   const prevPid = Number(prev?.pid || 0);
   if (prevPid > 1 && prevPid !== process.pid && isPidAlive(prevPid)) {
-    try {
-      process.kill(prevPid, 'SIGTERM');
-    } catch {
-      // ignore
-    }
+    stopProcessByPid(prevPid, { platform: process.platform });
   }
 }
 
@@ -317,11 +224,33 @@ function isActiveFastBridgeOwner() {
   return !ownerPid || ownerPid === process.pid || !isPidAlive(ownerPid);
 }
 
+const bridgeStatusWriter = createBridgeStatusWriter({
+  writeFn: (payload) => writeJsonAtomic(BRIDGE_STATUS_FILE, payload),
+});
+
+function syncIdleDisconnectTimer(connected) {
+  if (idleDisconnectTimer) {
+    clearTimeout(idleDisconnectTimer);
+    idleDisconnectTimer = null;
+  }
+  if (connected && wsClients.size === 0 && navWaiters.size === 0 && lastClientSeenAt > 0) {
+    const remainingMs = Math.max(50, 10_050 - (Date.now() - lastClientSeenAt));
+    idleDisconnectTimer = setTimeout(() => {
+      idleDisconnectTimer = null;
+      writeBridgeStatus();
+    }, remainingMs);
+    if (typeof idleDisconnectTimer.unref === 'function') {
+      idleDisconnectTimer.unref();
+    }
+  }
+}
+
 function writeBridgeStatus() {
   if (!isActiveFastBridgeOwner()) return;
   const connected = wsClients.size > 0 || navWaiters.size > 0 || Date.now() - lastClientSeenAt < 10_000;
+  syncIdleDisconnectTimer(connected);
   try {
-    writeJsonAtomic(BRIDGE_STATUS_FILE, {
+    bridgeStatusWriter.writeIfChanged({
       connected,
       pid: process.pid,
       wsClients: wsClients.size,
@@ -329,11 +258,48 @@ function writeBridgeStatus() {
       fastPort: fastBridgePort,
       lastAckedSeq,
       lastJumpLatencyMs,
-      updatedAt: new Date().toISOString(),
     });
   } catch {
     // ignore
   }
+}
+
+function checkNavFileAndWake() {
+  const raw = readJsonSafe(NAV_REQ_FILE, null);
+  if (!raw || typeof raw !== 'object') return;
+  dispatchNavImmediately(raw);
+}
+
+// Slow 2000ms nav_request.json fallback ONLY while at least one WS client or long-poll waiter is active
+const navFallbackController = createDemandIntervalController({
+  onTick: checkNavFileAndWake,
+  intervalMs: 2000,
+});
+
+// Keep open WebSockets warm & prevent Chromium background iframe freeze ONLY while WS clients exist
+const wsHeartbeatController = createDemandIntervalController({
+  onTick: () => {
+    if (wsClients.size === 0) return;
+    const hb = encodeWsTextFrame('{"type":"hb"}');
+    let removed = false;
+    for (const sock of Array.from(wsClients)) {
+      try {
+        sock.write(hb);
+      } catch {
+        if (wsClients.delete(sock)) removed = true;
+      }
+    }
+    if (removed) {
+      syncBridgeTimers();
+      setImmediate(writeBridgeStatus);
+    }
+  },
+  intervalMs: 12_000,
+});
+
+function syncBridgeTimers() {
+  navFallbackController.sync(wsClients.size + navWaiters.size);
+  wsHeartbeatController.sync(wsClients.size);
 }
 
 function dispatchNavImmediately(navObj) {
@@ -380,14 +346,9 @@ function dispatchNavImmediately(navObj) {
     }
   }
 
+  syncBridgeTimers();
   setImmediate(writeBridgeStatus);
   return true;
-}
-
-function checkNavFileAndWake() {
-  const raw = readJsonSafe(NAV_REQ_FILE, null);
-  if (!raw || typeof raw !== 'object') return;
-  dispatchNavImmediately(raw);
 }
 
 // Start dedicated 127.0.0.1 fast push + WebSocket server
@@ -468,6 +429,7 @@ fastServer.on('upgrade', (req, socket) => {
 
   wsClients.add(socket);
   lastClientSeenAt = Date.now();
+  syncBridgeTimers();
   setImmediate(writeBridgeStatus);
 
   let recvBuf = Buffer.alloc(0);
@@ -478,7 +440,10 @@ fastServer.on('upgrade', (req, socket) => {
     recvBuf = remaining;
     for (const msg of messages) {
       if (msg.close) {
-        wsClients.delete(socket);
+        if (wsClients.delete(socket)) {
+          syncBridgeTimers();
+          setImmediate(writeBridgeStatus);
+        }
         socket.end();
         return;
       }
@@ -504,6 +469,7 @@ fastServer.on('upgrade', (req, socket) => {
 
   const cleanup = () => {
     if (wsClients.delete(socket)) {
+      syncBridgeTimers();
       setImmediate(writeBridgeStatus);
     }
   };
@@ -529,37 +495,31 @@ fastServer.listen(0, '127.0.0.1', () => {
   }
 });
 
-// Self-terminate if Antigravity restarts its language_server and orphans this sidecar (ppid === 1)
-setInterval(() => {
-  if (isOrphanedFromParent()) {
-    process.exit(0);
-  }
-}, 4000);
-
-// Keep open WebSockets warm & prevent Chromium background iframe freeze
-setInterval(() => {
-  if (wsClients.size === 0) return;
-  const hb = encodeWsTextFrame('{"type":"hb"}');
-  for (const sock of Array.from(wsClients)) {
-    try {
-      sock.write(hb);
-    } catch {
-      wsClients.delete(sock);
+// Self-terminate on POSIX if Antigravity restarts its language_server and orphans this sidecar (ppid === 1)
+if (process.platform !== 'win32') {
+  const orphanTimer = setInterval(() => {
+    if (isOrphanedFromParent()) {
+      process.exit(0);
     }
+  }, 4000);
+  if (typeof orphanTimer.unref === 'function') {
+    orphanTimer.unref();
   }
-}, 12_000);
+}
 
+// Event-driven watch on plugin_data for nav_request.json (zero idle polling)
 try {
-  watch(DATA_DIR, (_eventType, filename) => {
+  const watcher = watch(DATA_DIR, (_eventType, filename) => {
     if (!filename || filename === 'nav_request.json') {
       checkNavFileAndWake();
     }
   });
+  watcher.on('error', () => {
+    // Demand-driven 2000ms fallback handles active clients if fs.watch fails
+  });
 } catch {
-  // Fallback poll
+  // Demand-driven 2000ms fallback handles active clients if fs.watch is unavailable
 }
-setInterval(checkNavFileAndWake, 250);
-setInterval(writeBridgeStatus, 5000);
 
 function getPendingNavFor(sinceSeq) {
   checkNavFileAndWake();
@@ -600,6 +560,7 @@ app.api(
   '/api/state',
   () => {
     lastClientSeenAt = Date.now();
+    setImmediate(writeBridgeStatus);
     const helper = getHelperStatus();
     return {
       ok: true,
@@ -629,6 +590,7 @@ app.api(
     return new Promise((resolvePromise) => {
       const timer = setTimeout(() => {
         navWaiters.delete(onWake);
+        syncBridgeTimers();
         setImmediate(writeBridgeStatus);
         resolvePromise({ ok: true, fastPort: fastBridgePort, nav: null });
       }, 18_000);
@@ -639,6 +601,7 @@ app.api(
       }
 
       navWaiters.add(onWake);
+      syncBridgeTimers();
       setImmediate(writeBridgeStatus);
     });
   },
