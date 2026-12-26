@@ -1,0 +1,30 @@
+[package]
+name = "hud-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+hud-core = { path = "../hud-core" }
+hud-render = { path = "../hud-render" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-graphics.workspace = true
+objc2-foundation.workspace = true
+objc2-quartz-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { workspace = true, features = ["zruntime"] }
+libc.workspace = true
+x11rb.workspace = true

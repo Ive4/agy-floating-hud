@@ -1,0 +1,12 @@
+[package]
+name = "hud-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+cosmic-text.workspace = true
+hud-core = { path = "../hud-core" }
+png.workspace = true
+tiny-skia.workspace = true
