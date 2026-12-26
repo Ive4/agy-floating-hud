@@ -23,6 +23,8 @@ const DIR_SCAN_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const ACTIVE_HELPER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_STEP_SCAN_WINDOW: i64 = 600;
 const RECENT_DB_LIMIT: usize = 40;
+const MAX_ANNOTATION_CACHE_ENTRIES: usize = 256;
+const WINDOWS_HOT_WAL_PROBE_COUNT: usize = 4;
 
 /// Windows NTFS WAL-safe cache key for SQLite databases.
 ///
@@ -41,42 +43,37 @@ pub struct DbCacheKey {
 
 impl DbCacheKey {
     pub fn compute(db_path: &Path) -> Option<Self> {
-        let db_meta = fs::metadata(db_path).ok()?;
-        let db_mtime = db_meta.modified().ok();
-        let db_size = db_meta.len();
+        let meta = stat_db_metadata(db_path)?;
+        Some(Self::from_meta_and_path(db_path, &meta))
+    }
 
-        let wal_path = wal_path_for(db_path);
-        let mut wal_mtime = None;
-        let mut wal_size = 0u64;
+    fn from_meta_and_path(db_path: &Path, meta: &DbStatMeta) -> Self {
         let mut wal_header = [0u8; 32];
         let mut wal_header_len = 0u8;
 
-        if let Ok(wal_meta) = fs::metadata(&wal_path) {
-            wal_mtime = wal_meta.modified().ok();
-            wal_size = wal_meta.len();
-            if wal_size > 0 {
-                if let Ok(mut fh) = File::open(&wal_path) {
-                    let mut total_read = 0usize;
-                    while total_read < 32 {
-                        match fh.read(&mut wal_header[total_read..]) {
-                            Ok(0) => break,
-                            Ok(n) => total_read += n,
-                            Err(_) => break,
-                        }
+        if meta.wal_size > 0 {
+            let wal_path = wal_path_for(db_path);
+            if let Ok(mut fh) = File::open(&wal_path) {
+                let mut total_read = 0usize;
+                while total_read < 32 {
+                    match fh.read(&mut wal_header[total_read..]) {
+                        Ok(0) => break,
+                        Ok(n) => total_read += n,
+                        Err(_) => break,
                     }
-                    wal_header_len = total_read as u8;
                 }
+                wal_header_len = total_read as u8;
             }
         }
 
-        Some(Self {
-            db_mtime,
-            db_size,
-            wal_mtime,
-            wal_size,
+        Self {
+            db_mtime: meta.db_mtime,
+            db_size: meta.db_size,
+            wal_mtime: meta.wal_mtime,
+            wal_size: meta.wal_size,
             wal_header,
             wal_header_len,
-        })
+        }
     }
 
     pub fn effective_mtime_secs(&self) -> f64 {
@@ -236,6 +233,7 @@ pub struct HudEngine {
     summaries_ordered_ids: Vec<String>,
     db_cache: HashMap<String, DbCachedRecord>,
     cached_conv_files: Vec<(String, PathBuf)>,
+    dirty_conv_ids: HashSet<String>,
     last_dir_scan: Option<Instant>,
     dir_scan_dirty: bool,
     hud_state_sig: Option<FileSignature>,
@@ -259,6 +257,7 @@ impl HudEngine {
             summaries_ordered_ids: Vec::new(),
             db_cache: HashMap::new(),
             cached_conv_files: Vec::new(),
+            dirty_conv_ids: HashSet::new(),
             last_dir_scan: None,
             dir_scan_dirty: true,
             hud_state_sig: None,
@@ -283,6 +282,13 @@ impl HudEngine {
         self.dir_scan_dirty = true;
     }
 
+    /// Marks a specific conversation DB as dirty so the next refresh prioritizes and probes its WAL header.
+    pub fn mark_conversation_dirty(&mut self, conv_id: &str) {
+        if conv_id.len() >= 32 {
+            self.dirty_conv_ids.insert(conv_id.to_string());
+        }
+    }
+
     /// Performs a full refresh using the current wall-clock time.
     pub fn refresh(&mut self, settings: &HudSettings) -> HudEngineSnapshot {
         self.refresh_at(settings, Utc::now())
@@ -302,14 +308,34 @@ impl HudEngine {
             &mut self.sibling_status_cache,
         );
 
+        let dirty_ids = std::mem::take(&mut self.dirty_conv_ids);
+
         let mut prioritized_ids: HashSet<String> = HashSet::new();
+        prioritized_ids.extend(dirty_ids.iter().cloned());
         prioritized_ids.extend(self.hud_state_cache.keys().cloned());
         prioritized_ids.extend(self.sibling_status_cache.keys().cloned());
         for cid in self.summaries_ordered_ids.iter().take(25) {
             prioritized_ids.insert(cid.clone());
         }
 
-        let recent_dbs = self.list_recent_conversation_dbs(RECENT_DB_LIMIT, &prioritized_ids);
+        let mut wal_probe_ids: HashSet<String> = HashSet::new();
+        wal_probe_ids.extend(dirty_ids.iter().cloned());
+        wal_probe_ids.extend(self.hud_state_cache.keys().cloned());
+        wal_probe_ids.extend(self.sibling_status_cache.keys().cloned());
+        for (cid, sum) in &self.summaries_cache {
+            if sum.not_fully_idle
+                || (!sum.status.is_empty() && sum.status != "CASCADE_RUN_STATUS_IDLE")
+            {
+                wal_probe_ids.insert(cid.clone());
+            }
+        }
+
+        let recent_dbs = self.list_recent_conversation_dbs(
+            RECENT_DB_LIMIT,
+            &prioritized_ids,
+            &wal_probe_ids,
+            &dirty_ids,
+        );
 
         let mut records: Vec<DbCachedRecord> = Vec::with_capacity(recent_dbs.len());
         for (cid, path, cache_key) in recent_dbs {
@@ -426,15 +452,16 @@ impl HudEngine {
 
             let (phase, detail) = evaluate_phase(rec, sum_entry, effective_hook, children, now);
 
-            let ann_title = cached_annotation_title(
-                &self.paths.annotations_dir,
-                conv_id,
-                &mut self.annotation_title_cache,
-            );
-            let conv_title = first_non_empty(&[
-                sum_entry.map(|s| s.title.as_str()).unwrap_or(""),
-                ann_title.as_str(),
-            ]);
+            let sum_title = sum_entry.map(|s| s.title.as_str()).unwrap_or("");
+            let conv_title = if !sum_title.is_empty() {
+                sum_title.to_string()
+            } else {
+                cached_annotation_title(
+                    &self.paths.annotations_dir,
+                    conv_id,
+                    &mut self.annotation_title_cache,
+                )
+            };
 
             let raw_hook_ws = extract_workspace_name_from_hook(raw_hook);
             let ws_name = first_non_empty(&[
@@ -777,6 +804,8 @@ impl HudEngine {
         &mut self,
         limit: usize,
         must_include: &HashSet<String>,
+        wal_probe_ids: &HashSet<String>,
+        dirty_ids: &HashSet<String>,
     ) -> Vec<(String, PathBuf, DbCacheKey)> {
         self.refresh_conv_dir_cache_if_needed();
 
@@ -816,18 +845,23 @@ impl HudEngine {
         let mut selected: Vec<(String, PathBuf, DbCacheKey)> = Vec::new();
         let mut selected_ids: HashSet<String> = HashSet::new();
 
-        for (cid, path, meta, _) in list.iter().take(limit) {
-            if let Some(key) = self.resolve_db_cache_key(cid, path, meta) {
-                selected_ids.insert(cid.clone());
-                selected.push((cid.clone(), path.clone(), key));
-            }
+        for (rank, (cid, path, meta, _)) in list.iter().take(limit).enumerate() {
+            let key = self.resolve_db_cache_key(cid, path, meta, rank, wal_probe_ids, dirty_ids);
+            selected_ids.insert(cid.clone());
+            selected.push((cid.clone(), path.clone(), key));
         }
 
-        for (cid, path, meta, _) in list.iter().skip(limit) {
+        for (offset, (cid, path, meta, _)) in list.iter().skip(limit).enumerate() {
             if must_include.contains(cid) && selected_ids.insert(cid.clone()) {
-                if let Some(key) = self.resolve_db_cache_key(cid, path, meta) {
-                    selected.push((cid.clone(), path.clone(), key));
-                }
+                let key = self.resolve_db_cache_key(
+                    cid,
+                    path,
+                    meta,
+                    limit + offset,
+                    wal_probe_ids,
+                    dirty_ids,
+                );
+                selected.push((cid.clone(), path.clone(), key));
             }
         }
 
@@ -839,20 +873,27 @@ impl HudEngine {
         cid: &str,
         path: &Path,
         meta: &DbStatMeta,
-    ) -> Option<DbCacheKey> {
-        #[cfg(not(windows))]
+        rank: usize,
+        wal_probe_ids: &HashSet<String>,
+        dirty_ids: &HashSet<String>,
+    ) -> DbCacheKey {
         if let Some(cached) = self.db_cache.get(cid) {
-            if cached.immediate_active_phase.is_none()
-                && cached.cache_key.db_mtime == meta.db_mtime
+            let meta_matches = cached.cache_key.db_mtime == meta.db_mtime
                 && cached.cache_key.db_size == meta.db_size
                 && cached.cache_key.wal_mtime == meta.wal_mtime
-                && cached.cache_key.wal_size == meta.wal_size
-            {
-                return Some(cached.cache_key.clone());
+                && cached.cache_key.wal_size == meta.wal_size;
+            if can_reuse_cached_db_key(
+                cfg!(windows),
+                rank,
+                wal_probe_ids.contains(cid),
+                dirty_ids.contains(cid),
+                cached.immediate_active_phase.is_some(),
+                meta_matches,
+            ) {
+                return cached.cache_key.clone();
             }
         }
-        let _ = (cid, meta);
-        DbCacheKey::compute(path)
+        DbCacheKey::from_meta_and_path(path, meta)
     }
 
     fn inspect_conversation_db(
@@ -1759,6 +1800,24 @@ pub fn parse_pbtxt_title(text: &str) -> String {
     String::new()
 }
 
+fn can_reuse_cached_db_key(
+    is_windows: bool,
+    rank: usize,
+    in_wal_probe_set: bool,
+    is_dirty: bool,
+    is_cached_active: bool,
+    meta_matches: bool,
+) -> bool {
+    if is_cached_active || !meta_matches {
+        return false;
+    }
+    if is_windows {
+        rank >= WINDOWS_HOT_WAL_PROBE_COUNT && !in_wal_probe_set
+    } else {
+        !is_dirty
+    }
+}
+
 struct DbStatMeta {
     db_mtime: Option<SystemTime>,
     db_size: u64,
@@ -1810,6 +1869,9 @@ fn cached_annotation_title(
     } else {
         String::new()
     };
+    if cache.len() >= MAX_ANNOTATION_CACHE_ENTRIES && !cache.contains_key(conv_id) {
+        cache.clear();
+    }
     cache.insert(conv_id.to_string(), (sig, title.clone()));
     title
 }
@@ -2571,5 +2633,129 @@ mod tests {
         crate::settings::clear_completed_sessions(&mut settings, &snap.sessions, now);
         let snap_cleared = engine.refresh_at(&settings, now);
         assert!(snap_cleared.sessions.is_empty());
+    }
+
+    #[test]
+    fn can_reuse_cached_db_key_windows_and_unix_policies() {
+        // Common guards: active cached DB or mismatched metadata must never reuse
+        assert!(!can_reuse_cached_db_key(true, 10, false, false, true, true));
+        assert!(!can_reuse_cached_db_key(
+            true, 10, false, false, false, false
+        ));
+        assert!(!can_reuse_cached_db_key(
+            false, 10, false, false, true, true
+        ));
+        assert!(!can_reuse_cached_db_key(
+            false, 10, false, false, false, false
+        ));
+
+        // Windows: probes top 4 hot DBs and anything in wal_probe_set; skips cold unchanged idle DBs
+        assert!(!can_reuse_cached_db_key(true, 0, false, false, false, true));
+        assert!(!can_reuse_cached_db_key(true, 3, false, false, false, true));
+        assert!(can_reuse_cached_db_key(true, 4, false, false, false, true));
+        assert!(!can_reuse_cached_db_key(true, 12, true, false, false, true));
+
+        // Non-Windows: skips unchanged idle DBs unless explicitly marked dirty
+        assert!(can_reuse_cached_db_key(false, 0, true, false, false, true));
+        assert!(!can_reuse_cached_db_key(false, 0, true, true, false, true));
+    }
+
+    #[test]
+    fn dirty_older_db_surfaces_and_annotation_cache_skips_when_summary_present() {
+        let tmp = TempDir::new().unwrap();
+        let paths = HudPaths::from_dirs(tmp.path().join("app"), tmp.path().join("plugin"));
+        let base_ts = 1_766_700_000i64;
+        let now = DateTime::from_timestamp(base_ts + 20, 0).unwrap();
+
+        let sum_rw = create_summaries_db(&paths.summaries_db);
+        let oldest_cid = "00000000-0000-0000-0000-000000000099";
+
+        for i in 0..45usize {
+            let cid = format!("11111111-1111-1111-1111-{i:012}");
+            let db_path = paths.conversations_dir.join(format!("{cid}.db"));
+            let rw = create_conv_db(&db_path, false);
+            rw.execute(
+                "INSERT INTO steps VALUES (0, 14, 3, ?1, ?2, NULL);",
+                rusqlite::params![
+                    encode_step_meta(base_ts + i as i64, Some(base_ts + i as i64 + 1)),
+                    encode_user_payload("Newer session")
+                ],
+            )
+            .unwrap();
+            rw.execute(
+                "INSERT INTO steps VALUES (1, 15, 3, ?1, ?2, NULL);",
+                rusqlite::params![
+                    encode_step_meta(base_ts + i as i64 + 1, Some(base_ts + i as i64 + 2)),
+                    encode_planner_payload("Done", &[])
+                ],
+            )
+            .unwrap();
+            drop(rw);
+            sum_rw
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, '', 'CASCADE_RUN_STATUS_IDLE', 0, '', '', 'p-1', '2025-12-26T00:00:00Z', '2025-12-26T00:00:00Z');",
+                    rusqlite::params![cid, format!("Session {i}")],
+                )
+                .unwrap();
+        }
+
+        // Create an older DB beyond RECENT_DB_LIMIT (40) that starts out cold
+        let old_db_path = paths.conversations_dir.join(format!("{oldest_cid}.db"));
+        let old_rw = create_conv_db(&old_db_path, false);
+        old_rw
+            .execute(
+                "INSERT INTO steps VALUES (0, 14, 3, ?1, ?2, NULL);",
+                rusqlite::params![
+                    encode_step_meta(base_ts - 1000, Some(base_ts - 999)),
+                    encode_user_payload("Old dirty session")
+                ],
+            )
+            .unwrap();
+        old_rw
+            .execute(
+                "INSERT INTO steps VALUES (1, 132, 2, ?1, ?2, NULL);",
+                rusqlite::params![
+                    encode_step_meta(base_ts - 998, None),
+                    encode_tool_payload("run_command", r#"{"CommandLine":"echo alive"}"#)
+                ],
+            )
+            .unwrap();
+        drop(old_rw);
+        sum_rw
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Old Summary Title', '', 'CASCADE_RUN_STATUS_RUNNING', 1, '', '', 'p-1', '2025-12-25T00:00:00Z', '2025-12-25T00:00:00Z');",
+                [oldest_cid],
+            )
+            .unwrap();
+        drop(sum_rw);
+
+        // Push oldest_cid's mtime behind the 45 newer DBs
+        let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs((base_ts - 10_000) as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(&old_db_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let settings = HudSettings::default();
+        let mut engine = HudEngine::new(paths);
+
+        // Initial refresh: oldest_cid is outside RECENT_DB_LIMIT and not in top-25 summaries_ordered_ids
+        let snap1 = engine.refresh_at(&settings, now);
+        assert!(snap1.sessions.iter().all(|s| s.id != oldest_cid));
+        // Summary titles are present, so annotation_title_cache must remain empty
+        assert!(engine.annotation_title_cache.is_empty());
+
+        // Marking oldest_cid dirty prioritizes it on the next refresh and retains it because it is running
+        engine.mark_conversation_dirty(oldest_cid);
+        let snap2 = engine.refresh_at(&settings, now);
+        let found = snap2
+            .sessions
+            .iter()
+            .find(|s| s.id == oldest_cid)
+            .expect("dirty older running DB should surface in snapshot");
+        assert_eq!(found.conversation_title, "Old Summary Title");
+        assert!(engine.annotation_title_cache.is_empty());
     }
 }

@@ -5,8 +5,8 @@
 //!   WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) with atomic premultiplied BGRA `UpdateLayeredWindow(ULW_ALPHA)`
 //! - 0 Hz native per-pixel alpha click-through; `WM_MOUSEACTIVATE -> MA_NOACTIVATE`; `TrackMouseEvent(TME_LEAVE)`;
 //!   `SetCapture` drag
-//! - Event-driven `MsgWaitForMultipleObjects` + one-shot `SetTimer` driven ONLY by
-//!   `FrameScheduler::next_frame_deadline` (`KillTimer` when `None` -> 0 fps idle!)
+//! - Event-driven `MsgWaitForMultipleObjects` + `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` wait loop
+//!   driven ONLY by `FrameScheduler::next_frame_deadline` (`INFINITE` when `None` -> 0 fps idle!)
 //! - Native Win32 `CreatePopupMenu`/`TrackPopupMenuEx` right-click menu + `Shell_NotifyIconW` tray icon
 //! - `EnumWindows` + `QueryFullProcessImageNameW` focusing `antigravity.exe` (excluding browsers/terminals)
 //! - `PlaySoundW` (`SND_ALIAS | SND_ASYNC`) system alerts
@@ -26,7 +26,7 @@ use hud_core::{
 use hud_render::RenderFrame;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
@@ -37,8 +37,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, INFINITE,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, CancelWaitableTimer, CreateWaitableTimerExW, GetCurrentThreadId,
+    OpenProcess, QueryFullProcessImageNameW, SetWaitableTimer,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, TIMER_ALL_ACCESS,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -54,16 +56,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, KillTimer, LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    ShowWindow, TrackPopupMenuEx, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HICON, HMENU, ICONINFO, IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG, PM_REMOVE,
-    QS_ALLINPUT, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    TrackPopupMenuEx, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    HICON, HMENU, ICONINFO, IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG, PM_REMOVE, QS_ALLINPUT,
+    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_QUIT,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::controller::{ControllerEffects, HudController};
@@ -75,8 +77,9 @@ use crate::singleton::SingletonGuard;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_ENGINE_WAKE: u32 = WM_APP + 2;
-const ANIM_TIMER_ID: usize = 1;
 const TRAY_ICON_UID: u32 = 1;
+const WIN_WAIT_OBJECT_0: u32 = 0;
+const HIGH_RES_WAIT_THRESHOLD: Duration = Duration::from_millis(250);
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -276,16 +279,321 @@ unsafe extern "system" fn enum_monitors_proc(
     1
 }
 
+/// Persistent grow-only top-down DIB section + memory DC reused across frames to eliminate
+/// per-frame `CreateDIBSection` / `CreateCompatibleDC` / `bgra_pixels()` allocations.
+struct WinLayeredSurface {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u8,
+    cap_w: i32,
+    cap_h: i32,
+}
+
+impl WinLayeredSurface {
+    fn new() -> Self {
+        Self {
+            mem_dc: ptr::null_mut(),
+            hbmp: ptr::null_mut(),
+            old_obj: ptr::null_mut(),
+            bits: ptr::null_mut(),
+            cap_w: 0,
+            cap_h: 0,
+        }
+    }
+
+    fn ensure_capacity(&mut self, w: i32, h: i32) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        if self.mem_dc.is_null() {
+            // SAFETY: creating a memory DC compatible with the primary screen.
+            self.mem_dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+            if self.mem_dc.is_null() {
+                return false;
+            }
+        }
+        if !self.hbmp.is_null() && !self.bits.is_null() && w <= self.cap_w && h <= self.cap_h {
+            return true;
+        }
+
+        let new_w = w.max(self.cap_w);
+        let new_h = h.max(self.cap_h);
+        let size_bytes = (new_w as usize) * (new_h as usize) * 4;
+        // SAFETY: zero-initialized `BITMAPINFO` populated for top-down 32bpp BGRA DIB.
+        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: new_w,
+            biHeight: -new_h, // Negative height = top-down DIB matching tiny-skia row order
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: size_bytes as u32,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+
+        let mut raw_bits: *mut c_void = ptr::null_mut();
+        // SAFETY: allocating top-down DIB section attached to `self.mem_dc`.
+        let new_bmp = unsafe {
+            CreateDIBSection(
+                self.mem_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut raw_bits,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if new_bmp.is_null() || raw_bits.is_null() {
+            if !new_bmp.is_null() {
+                // SAFETY: releasing newly created bitmap whose pointer query failed.
+                unsafe {
+                    DeleteObject(new_bmp as HGDIOBJ);
+                }
+            }
+            return false;
+        }
+
+        // SAFETY: restoring previous object and deleting superseded bitmap before selecting new one.
+        unsafe {
+            if !self.hbmp.is_null() {
+                if !self.old_obj.is_null() {
+                    SelectObject(self.mem_dc, self.old_obj);
+                }
+                DeleteObject(self.hbmp as HGDIOBJ);
+            }
+            self.old_obj = SelectObject(self.mem_dc, new_bmp as HGDIOBJ);
+        }
+        self.hbmp = new_bmp;
+        self.bits = raw_bits.cast::<u8>();
+        self.cap_w = new_w;
+        self.cap_h = new_h;
+        true
+    }
+
+    fn present(&mut self, hwnd: HWND, frame: &RenderFrame, phys_x: i32, phys_y: i32) {
+        let w = frame.width_px as i32;
+        let h = frame.height_px as i32;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let src_stride = (w as usize) * 4;
+        let expected_src_len = src_stride * (h as usize);
+        if frame.rgba_pixels.len() < expected_src_len {
+            return;
+        }
+        if !self.ensure_capacity(w, h) {
+            return;
+        }
+
+        let dst_stride = (self.cap_w as usize) * 4;
+        let dst_total = dst_stride * (self.cap_h as usize);
+        // SAFETY: `self.bits` points to a valid writable `dst_total`-byte DIB buffer owned by `self.hbmp`.
+        let dst_buf = unsafe { std::slice::from_raw_parts_mut(self.bits, dst_total) };
+        let src = frame.rgba_pixels.as_slice();
+        for y in 0..(h as usize) {
+            let src_row = &src[(y * src_stride)..((y + 1) * src_stride)];
+            let dst_row = &mut dst_buf[(y * dst_stride)..(y * dst_stride + src_stride)];
+            for (sp, dp) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dp[0] = sp[2];
+                dp[1] = sp[1];
+                dp[2] = sp[0];
+                dp[3] = sp[3];
+            }
+        }
+
+        let pt_dst = POINT {
+            x: phys_x,
+            y: phys_y,
+        };
+        let size = SIZE { cx: w, cy: h };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: `self.mem_dc` holds `self.hbmp` populated with premultiplied BGRA pixels.
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                ptr::null_mut(),
+                &pt_dst,
+                &size,
+                self.mem_dc,
+                &pt_src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+        }
+    }
+}
+
+impl Drop for WinLayeredSurface {
+    fn drop(&mut self) {
+        // SAFETY: restoring original GDI object before deleting our owned DIB and memory DC.
+        unsafe {
+            if !self.mem_dc.is_null() && !self.hbmp.is_null() {
+                if !self.old_obj.is_null() {
+                    SelectObject(self.mem_dc, self.old_obj);
+                }
+                DeleteObject(self.hbmp as HGDIOBJ);
+                self.hbmp = ptr::null_mut();
+            }
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+                self.mem_dc = ptr::null_mut();
+            }
+        }
+        self.bits = ptr::null_mut();
+    }
+}
+
+/// Performs a position-only `UpdateLayeredWindow` move without re-uploading pixels to DWM.
+fn move_layered_window(hwnd: HWND, phys_x: i32, phys_y: i32) {
+    let pt_dst = POINT {
+        x: phys_x,
+        y: phys_y,
+    };
+    // SAFETY: null `hdcSrc`/`psize`/`pblend` with `dwFlags = 0` moves the layered window only.
+    unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            ptr::null_mut(),
+            &pt_dst,
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            0,
+        );
+    }
+}
+
+/// High-resolution waitable timer eliminating Windows' default 15.625ms tick stutter during
+/// active springs and hover delays without calling process-wide `timeBeginPeriod(1)`.
+struct HighResWaitTimer {
+    handle: HANDLE,
+    armed: bool,
+}
+
+impl HighResWaitTimer {
+    fn new() -> Self {
+        // SAFETY: creating an unnamed auto-reset high-resolution waitable timer; falls back to null on older Windows.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                ptr::null(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self {
+            handle,
+            armed: false,
+        }
+    }
+
+    fn cancel_if_armed(&mut self) {
+        if self.armed && !self.handle.is_null() {
+            // SAFETY: cancelling our owned valid waitable timer handle.
+            unsafe {
+                CancelWaitableTimer(self.handle);
+            }
+            self.armed = false;
+        }
+    }
+
+    fn wait_for_messages(&mut self, remaining: Option<Duration>, high_precision: bool) {
+        match remaining {
+            None => {
+                self.cancel_if_armed();
+                // SAFETY: waiting on our thread message queue with no kernel handles (0 fps idle).
+                unsafe {
+                    MsgWaitForMultipleObjects(0, ptr::null(), 0, INFINITE, QS_ALLINPUT);
+                }
+            }
+            Some(rem) if rem.is_zero() => {
+                self.cancel_if_armed();
+            }
+            Some(rem)
+                if !self.handle.is_null() && (high_precision || rem < HIGH_RES_WAIT_THRESHOLD) =>
+            {
+                let due_100ns = -((rem.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
+                // SAFETY: arming one-shot relative waitable timer with negative 100ns due time.
+                if unsafe { SetWaitableTimer(self.handle, &due_100ns, 0, None, ptr::null(), 0) }
+                    != 0
+                {
+                    self.armed = true;
+                    // SAFETY: waiting on our valid waitable timer handle or any queued input message.
+                    let wait_res = unsafe {
+                        MsgWaitForMultipleObjects(1, &self.handle, 0, INFINITE, QS_ALLINPUT)
+                    };
+                    if wait_res == WIN_WAIT_OBJECT_0 {
+                        self.armed = false;
+                    }
+                    return;
+                }
+                self.cancel_if_armed();
+                let wait_ms = rem
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .clamp(1, u32::MAX as u128) as u32;
+                // SAFETY: fallback timeout wait on thread message queue.
+                unsafe {
+                    MsgWaitForMultipleObjects(0, ptr::null(), 0, wait_ms, QS_ALLINPUT);
+                }
+            }
+            Some(rem) => {
+                self.cancel_if_armed();
+                let wait_ms = rem
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .clamp(1, u32::MAX as u128) as u32;
+                // SAFETY: power-coalesced timeout wait on thread message queue for long idle intervals.
+                unsafe {
+                    MsgWaitForMultipleObjects(0, ptr::null(), 0, wait_ms, QS_ALLINPUT);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HighResWaitTimer {
+    fn drop(&mut self) {
+        self.cancel_if_armed();
+        if !self.handle.is_null() {
+            // SAFETY: closing our owned waitable timer handle once on drop.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
 /// Owned Win32 application state stored via `GWLP_USERDATA` for `wnd_proc`.
 struct WinHudState {
     hwnd: HWND,
     monitors: WinMonitorMap,
+    surface: WinLayeredSurface,
+    wait_timer: HighResWaitTimer,
     controller: HudController,
     engine_handle: EngineHandle,
     engine_rx: Receiver<EngineUpdate>,
     tracking_leave: bool,
-    timer_armed: bool,
-    scheduled_timer_deadline: Option<Instant>,
     window_shown: bool,
     menu_open: bool,
     tray_icon: HICON,
@@ -304,7 +612,6 @@ impl WinHudState {
             focus_antigravity_windows();
         }
         if effects.quit || self.controller.should_quit() {
-            self.kill_timer();
             // SAFETY: posting quit message to our own thread message queue.
             unsafe {
                 PostQuitMessage(0);
@@ -320,7 +627,6 @@ impl WinHudState {
                 }
                 self.window_shown = false;
             }
-            self.update_timer(now, utc_now);
             return;
         }
 
@@ -332,16 +638,24 @@ impl WinHudState {
             let (px, py) = self
                 .monitors
                 .logical_point_to_phys(tight.x, tight.y, disp_idx);
-            present_layered_window(self.hwnd, frame, px, py);
+            self.surface.present(self.hwnd, frame, px, py);
             presented = true;
-        } else if effects.window_moved || effects.visibility_changed {
+        } else if effects.visibility_changed || !self.window_shown {
             if let Some(frame) = self.controller.last_frame() {
                 let tight = tight_window_rect(origin, frame.logical_bounds);
                 let (px, py) = self
                     .monitors
                     .logical_point_to_phys(tight.x, tight.y, disp_idx);
-                present_layered_window(self.hwnd, frame, px, py);
+                self.surface.present(self.hwnd, frame, px, py);
                 presented = true;
+            }
+        } else if effects.window_moved {
+            if let Some(frame) = self.controller.last_frame() {
+                let tight = tight_window_rect(origin, frame.logical_bounds);
+                let (px, py) = self
+                    .monitors
+                    .logical_point_to_phys(tight.x, tight.y, disp_idx);
+                move_layered_window(self.hwnd, px, py);
             }
         }
         if presented && !self.window_shown {
@@ -351,50 +665,26 @@ impl WinHudState {
             }
             self.window_shown = true;
         }
-
-        self.update_timer(now, utc_now);
     }
 
-    fn kill_timer(&mut self) {
-        self.scheduled_timer_deadline = None;
-        if self.timer_armed {
-            // SAFETY: killing timer on our owned HWND.
-            unsafe {
-                KillTimer(self.hwnd, ANIM_TIMER_ID);
+    fn handle_mouse_move(&mut self) {
+        if !self.tracking_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: `tme` is properly initialized with `cbSize`.
+            if unsafe { TrackMouseEvent(&mut tme) } != 0 {
+                self.tracking_leave = true;
             }
-            self.timer_armed = false;
         }
-    }
-
-    fn update_timer(&mut self, now: Instant, utc_now: chrono::DateTime<Utc>) {
-        match self.controller.next_frame_deadline(now, utc_now) {
-            Some(deadline) => {
-                if self.timer_armed
-                    && self.scheduled_timer_deadline.is_some_and(|prev| {
-                        let diff = if prev >= deadline {
-                            prev.saturating_duration_since(deadline)
-                        } else {
-                            deadline.saturating_duration_since(prev)
-                        };
-                        diff <= Duration::from_millis(2)
-                    })
-                {
-                    return;
-                }
-                let ms = deadline
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .clamp(1, u32::MAX as u128) as u32;
-                // SAFETY: arming one-shot timer on our owned HWND.
-                unsafe {
-                    SetTimer(self.hwnd, ANIM_TIMER_ID, ms, None);
-                }
-                self.timer_armed = true;
-                self.scheduled_timer_deadline = Some(deadline);
-            }
-            None => {
-                self.kill_timer();
-            }
+        let (lx, ly) = self.cursor_logical();
+        let now = Instant::now();
+        let fx = self.controller.on_pointer_move(lx, ly, now);
+        if fx.has_any_effect() {
+            self.sync_and_present(fx, now);
         }
     }
 
@@ -561,12 +851,12 @@ pub fn run() -> Result<(), String> {
     let mut state = Box::new(WinHudState {
         hwnd,
         monitors,
+        surface: WinLayeredSurface::new(),
+        wait_timer: HighResWaitTimer::new(),
         controller,
         engine_handle,
         engine_rx,
         tracking_leave: false,
-        timer_armed: false,
-        scheduled_timer_deadline: None,
         window_shown: false,
         menu_open: false,
         tray_icon,
@@ -592,7 +882,8 @@ pub fn run() -> Result<(), String> {
     // Event-driven Win32 message loop: sleeps with INFINITE when FrameScheduler returns None (0 fps idle!)
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     'main_loop: loop {
-        // 1. Drain all pending Win32 messages
+        // 1. Drain all pending Win32 messages, coalescing bursts of WM_MOUSEMOVE
+        let mut pending_mouse_move = false;
         loop {
             // SAFETY: polling our thread message queue.
             if unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } == 0 {
@@ -601,11 +892,22 @@ pub fn run() -> Result<(), String> {
             if msg.message == WM_QUIT {
                 break 'main_loop;
             }
+            if msg.message == WM_MOUSEMOVE && msg.hwnd == hwnd {
+                pending_mouse_move = true;
+                continue;
+            }
+            if pending_mouse_move {
+                state.handle_mouse_move();
+                pending_mouse_move = false;
+            }
             // SAFETY: dispatching standard Win32 message.
             unsafe {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        if pending_mouse_move {
+            state.handle_mouse_move();
         }
 
         if state.controller.should_quit() {
@@ -621,7 +923,7 @@ pub fn run() -> Result<(), String> {
                 fx.merge(state.controller.tick(now, utc_now));
             }
         }
-        if fx != ControllerEffects::default() {
+        if fx.has_any_effect() {
             state.sync_and_present(fx, now);
             if state.controller.should_quit() {
                 break;
@@ -630,21 +932,19 @@ pub fn run() -> Result<(), String> {
 
         // 3. Sleep until next message or FrameScheduler deadline (INFINITE when idle -> 0% CPU!)
         let after = Instant::now();
-        let wait_ms = match state.controller.next_frame_deadline(after, Utc::now()) {
-            Some(deadline) => deadline
-                .saturating_duration_since(after)
-                .as_millis()
-                .clamp(1, u32::MAX as u128) as u32,
-            None => INFINITE,
-        };
-        // SAFETY: waiting on our thread message queue with no kernel handles.
-        unsafe {
-            MsgWaitForMultipleObjects(0, ptr::null(), 0, wait_ms, QS_ALLINPUT);
-        }
+        let utc_after = Utc::now();
+        let remaining = state
+            .controller
+            .next_frame_deadline(after, utc_after)
+            .map(|deadline| deadline.saturating_duration_since(after));
+        let high_precision = state.controller.is_spring_in_motion()
+            || state.controller.has_pending_interaction_timer();
+        state
+            .wait_timer
+            .wait_for_messages(remaining, high_precision);
     }
 
     // Clean teardown before dropping state
-    state.kill_timer();
     state.remove_tray_icon();
     // SAFETY: clearing GWLP_USERDATA before destroying window and dropping state.
     unsafe {
@@ -678,37 +978,13 @@ unsafe extern "system" fn wnd_proc(
         WM_ENGINE_WAKE => {
             let now = Instant::now();
             let fx = state.drain_engine_updates(now);
-            state.sync_and_present(fx, now);
-            0
-        }
-        WM_TIMER => {
-            if wparam == ANIM_TIMER_ID {
-                state.kill_timer();
-                let now = Instant::now();
-                let fx = state.controller.tick(now, Utc::now());
+            if fx.has_any_effect() {
                 state.sync_and_present(fx, now);
             }
             0
         }
         WM_MOUSEMOVE => {
-            if !state.tracking_leave {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                // SAFETY: `tme` is properly initialized with `cbSize`.
-                if unsafe { TrackMouseEvent(&mut tme) } != 0 {
-                    state.tracking_leave = true;
-                }
-            }
-            let (lx, ly) = state.cursor_logical();
-            let now = Instant::now();
-            let fx = state.controller.on_pointer_move(lx, ly, now);
-            if fx.has_any_effect() {
-                state.sync_and_present(fx, now);
-            }
+            state.handle_mouse_move();
             0
         }
         WM_MOUSELEAVE => {
@@ -728,7 +1004,9 @@ unsafe extern "system" fn wnd_proc(
             let (lx, ly) = state.cursor_logical();
             let now = Instant::now();
             let fx = state.controller.on_pointer_down(lx, ly);
-            state.sync_and_present(fx, now);
+            if fx.has_any_effect() {
+                state.sync_and_present(fx, now);
+            }
             0
         }
         WM_LBUTTONUP => {
@@ -739,7 +1017,9 @@ unsafe extern "system" fn wnd_proc(
             let (lx, ly) = state.cursor_logical();
             let now = Instant::now();
             let fx = state.controller.on_pointer_up(lx, ly, now);
-            state.sync_and_present(fx, now);
+            if fx.has_any_effect() {
+                state.sync_and_present(fx, now);
+            }
             0
         }
         WM_RBUTTONUP => {
@@ -775,83 +1055,12 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
-            state.kill_timer();
             unsafe {
                 PostQuitMessage(0);
             }
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-/// Presents a tightly bounded premultiplied BGRA frame atomically via `UpdateLayeredWindow(ULW_ALPHA)`.
-fn present_layered_window(hwnd: HWND, frame: &RenderFrame, phys_x: i32, phys_y: i32) {
-    let w = frame.width_px as i32;
-    let h = frame.height_px as i32;
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let bgra = frame.bgra_pixels();
-    let expected_len = (w as usize) * (h as usize) * 4;
-    if bgra.len() < expected_len {
-        return;
-    }
-
-    // SAFETY: standard GDI DIB section creation + UpdateLayeredWindow commit + full GDI cleanup.
-    unsafe {
-        let screen_dc = GetDC(ptr::null_mut());
-        if screen_dc.is_null() {
-            return;
-        }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_null() {
-            ReleaseDC(ptr::null_mut(), screen_dc);
-            return;
-        }
-
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // Negative height = top-down DIB matching tiny-skia row order
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: expected_len as u32,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
-
-        let mut bits: *mut c_void = ptr::null_mut();
-        let hbmp: HBITMAP =
-            CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-        if !hbmp.is_null() && !bits.is_null() {
-            ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), expected_len);
-            let old_obj: HGDIOBJ = SelectObject(mem_dc, hbmp as HGDIOBJ);
-            let pt_dst = POINT {
-                x: phys_x,
-                y: phys_y,
-            };
-            let size = SIZE { cx: w, cy: h };
-            let pt_src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            UpdateLayeredWindow(
-                hwnd, screen_dc, &pt_dst, &size, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
-            );
-            SelectObject(mem_dc, old_obj);
-            DeleteObject(hbmp as HGDIOBJ);
-        }
-
-        DeleteDC(mem_dc);
-        ReleaseDC(ptr::null_mut(), screen_dc);
     }
 }
 

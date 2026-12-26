@@ -52,6 +52,7 @@ enum WorkerEvent {
     Fs {
         plugin_dir_changed: bool,
         conv_dir_structure_changed: bool,
+        dirty_conv_ids: Vec<String>,
     },
     Command(EngineCommand),
 }
@@ -288,12 +289,16 @@ fn run_engine_loop(
             Ok(WorkerEvent::Fs {
                 plugin_dir_changed,
                 conv_dir_structure_changed,
+                dirty_conv_ids,
             }) => {
                 if plugin_dir_changed {
                     pending_plugin_check = true;
                 }
                 if conv_dir_structure_changed {
                     engine.mark_conversations_dir_dirty();
+                }
+                for cid in dirty_conv_ids {
+                    engine.mark_conversation_dirty(&cid);
                 }
                 if debounce_deadline.is_none() {
                     debounce_deadline = Some(Instant::now() + EVENT_DEBOUNCE);
@@ -422,6 +427,21 @@ impl WatcherHandles {
     }
 }
 
+fn extract_conv_id_from_filename(file_name: &str) -> Option<&str> {
+    if file_name.starts_with('.') {
+        return None;
+    }
+    let stem = file_name
+        .strip_suffix(".db-wal")
+        .or_else(|| file_name.strip_suffix(".db-shm"))
+        .or_else(|| file_name.strip_suffix(".db"))?;
+    if stem.len() >= 32 {
+        Some(stem)
+    } else {
+        None
+    }
+}
+
 fn classify_fs_event(
     event: &Event,
     plugin_dir: &Path,
@@ -435,6 +455,7 @@ fn classify_fs_event(
     let mut relevant = false;
     let mut plugin_dir_changed = false;
     let mut conv_dir_structure_changed = false;
+    let mut dirty_conv_ids: Vec<String> = Vec::new();
 
     for path in &event.paths {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -453,6 +474,11 @@ fn classify_fs_event(
 
         if path.parent() == Some(conv_dir) || path == conv_dir {
             relevant = true;
+            if let Some(cid) = extract_conv_id_from_filename(file_name) {
+                if !dirty_conv_ids.iter().any(|existing| existing == cid) {
+                    dirty_conv_ids.push(cid.to_string());
+                }
+            }
             if matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_))
                 || matches!(
                     event.kind,
@@ -487,6 +513,7 @@ fn classify_fs_event(
     Some(WorkerEvent::Fs {
         plugin_dir_changed,
         conv_dir_structure_changed,
+        dirty_conv_ids,
     })
 }
 
@@ -509,6 +536,53 @@ mod tests {
         assert_eq!(adaptive_fallback_interval(0), Duration::from_secs(5));
         assert_eq!(adaptive_fallback_interval(1), Duration::from_secs(1));
         assert_eq!(adaptive_fallback_interval(3), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn classify_fs_event_extracts_dirty_conv_ids_and_deduplicates() {
+        let app_dir = Path::new("/tmp/app");
+        let plugin_dir = Path::new("/tmp/plugin");
+        let conv_dir = Path::new("/tmp/app/conversations");
+        let cid = "11111111-2222-3333-4444-555555555555";
+
+        assert_eq!(
+            extract_conv_id_from_filename(&format!("{cid}.db")),
+            Some(cid)
+        );
+        assert_eq!(
+            extract_conv_id_from_filename(&format!("{cid}.db-wal")),
+            Some(cid)
+        );
+        assert_eq!(
+            extract_conv_id_from_filename(&format!("{cid}.db-shm")),
+            Some(cid)
+        );
+        assert_eq!(extract_conv_id_from_filename(&format!(".{cid}.db")), None);
+        assert_eq!(extract_conv_id_from_filename("short.db"), None);
+
+        let ev = Event {
+            kind: EventKind::Modify(notify::event::ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )),
+            paths: vec![
+                conv_dir.join(format!("{cid}.db")),
+                conv_dir.join(format!("{cid}.db-wal")),
+                conv_dir.join("ignored.tmp"),
+            ],
+            attrs: Default::default(),
+        };
+        match classify_fs_event(&ev, plugin_dir, conv_dir, app_dir) {
+            Some(WorkerEvent::Fs {
+                plugin_dir_changed,
+                conv_dir_structure_changed,
+                dirty_conv_ids,
+            }) => {
+                assert!(!plugin_dir_changed);
+                assert!(!conv_dir_structure_changed);
+                assert_eq!(dirty_conv_ids, vec![cid.to_string()]);
+            }
+            _ => panic!("expected WorkerEvent::Fs"),
+        }
     }
 
     #[test]

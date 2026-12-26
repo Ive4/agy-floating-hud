@@ -136,7 +136,9 @@ impl TextEngine {
 
         #[cfg(target_os = "macos")]
         let font_system = build_macos_minimal_font_system(ui_candidates, mono_candidates);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let font_system = build_windows_minimal_font_system(ui_candidates, mono_candidates);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let font_system = FontSystem::new();
 
         let ui_family = find_installed_family_in_db(font_system.db(), ui_candidates);
@@ -583,6 +585,57 @@ fn build_macos_minimal_font_system(ui_candidates: &[&str], mono_candidates: &[&s
     ];
     for p in FIXED_PATHS {
         let path = std::path::Path::new(p);
+        if path.is_file() {
+            let _ = db.load_font_file(path);
+        }
+    }
+
+    let mut ui_found = find_installed_family_in_db(&db, ui_candidates);
+    let mut mono_found = find_installed_family_in_db(&db, mono_candidates);
+    if db.is_empty() || ui_found.is_none() {
+        db.load_system_fonts();
+        ui_found = find_installed_family_in_db(&db, ui_candidates);
+        mono_found = find_installed_family_in_db(&db, mono_candidates);
+    }
+
+    if let Some(ref ui) = ui_found {
+        db.set_sans_serif_family(ui.clone());
+    }
+    if let Some(ref mono) = mono_found {
+        db.set_monospace_family(mono.clone());
+    }
+
+    FontSystem::new_with_locale_and_db("zh-Hans".to_string(), db)
+}
+
+#[cfg(target_os = "windows")]
+fn build_windows_minimal_font_system(
+    ui_candidates: &[&str],
+    mono_candidates: &[&str],
+) -> FontSystem {
+    let mut db = cosmic_text::fontdb::Database::new();
+
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+
+    const FIXED_FILES: &[&str] = &[
+        "msyh.ttc",
+        "msyhbd.ttc",
+        "msyhl.ttc",
+        "segoeui.ttf",
+        "segoeuib.ttf",
+        "seguisb.ttf",
+        "segoeuil.ttf",
+        "consola.ttf",
+        "consolab.ttf",
+        "arial.ttf",
+        "arialbd.ttf",
+        "seguisym.ttf",
+    ];
+    for file in FIXED_FILES {
+        let path = fonts_dir.join(file);
         if path.is_file() {
             let _ = db.load_font_file(path);
         }
