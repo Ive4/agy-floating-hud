@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use hud_core::{
@@ -105,7 +106,7 @@ pub struct RenderFrame {
     /// Tight visible interactive content bounds inside the `500x600` virtual canvas (excludes outer shadow bleed).
     pub active_rect: RectF,
     /// Tight premultiplied RGBA8888 pixel buffer (`width_px * height_px * 4` bytes).
-    pub rgba_pixels: Vec<u8>,
+    pub rgba_pixels: Arc<Vec<u8>>,
     /// Analytical hit map in virtual `500x600` canvas coordinates.
     pub hit_map: HitMap,
     /// Telemetry flag: guaranteed `false` when collapsed (`width_progress == 0 && height_progress == 0`).
@@ -379,7 +380,7 @@ impl HudScene {
                 scale_factor: scale,
                 logical_bounds,
                 active_rect,
-                rgba_pixels: pixmap.take(),
+                rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: false,
             };
@@ -410,6 +411,7 @@ impl HudScene {
             alpha_mul: panel_alpha,
             content_alpha: 1.0,
             interactive: input.is_expanded,
+            draw_backdrop: true,
         };
         let exp_dims = measure_expanded(&exp_ctx_base);
 
@@ -529,6 +531,7 @@ impl HudScene {
                     e_ctx.alpha_mul = panel_alpha * card_alpha;
                     e_ctx.content_alpha = card_alpha;
                     e_ctx.interactive = input.is_expanded;
+                    e_ctx.draw_backdrop = false;
                     draw_expanded(
                         &mut pixmap,
                         local_rect,
@@ -550,7 +553,7 @@ impl HudScene {
                 scale_factor: scale,
                 logical_bounds,
                 active_rect,
-                rgba_pixels: pixmap.take(),
+                rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: true,
             };
@@ -649,6 +652,7 @@ impl HudScene {
                     e_ctx.alpha_mul = panel_alpha * cross_in;
                     e_ctx.content_alpha = cross_in;
                     e_ctx.interactive = input.is_expanded;
+                    e_ctx.draw_backdrop = false;
                     draw_expanded(
                         &mut pixmap,
                         local_rect,
@@ -670,7 +674,7 @@ impl HudScene {
                 scale_factor: scale,
                 logical_bounds,
                 active_rect,
-                rgba_pixels: pixmap.take(),
+                rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: true,
             };
@@ -768,7 +772,7 @@ impl HudScene {
                 scale_factor: scale,
                 logical_bounds,
                 active_rect,
-                rgba_pixels: pixmap.take(),
+                rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: true,
             };
@@ -838,7 +842,7 @@ impl HudScene {
                 scale_factor: scale,
                 logical_bounds,
                 active_rect,
-                rgba_pixels: pixmap.take(),
+                rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: true,
             };
@@ -950,6 +954,7 @@ impl HudScene {
                 e_ctx.alpha_mul = panel_alpha * card_alpha;
                 e_ctx.content_alpha = card_alpha;
                 e_ctx.interactive = input.is_expanded;
+                e_ctx.draw_backdrop = shell_alpha <= 0.02;
                 draw_expanded(
                     &mut pixmap,
                     local_rect,
@@ -1001,7 +1006,7 @@ impl HudScene {
             scale_factor: scale,
             logical_bounds,
             active_rect,
-            rgba_pixels: pixmap.take(),
+            rgba_pixels: Arc::new(pixmap.take()),
             hit_map,
             expanded_rendered: true,
         }

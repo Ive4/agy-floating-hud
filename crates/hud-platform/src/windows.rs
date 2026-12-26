@@ -285,6 +285,7 @@ struct WinHudState {
     engine_rx: Receiver<EngineUpdate>,
     tracking_leave: bool,
     timer_armed: bool,
+    scheduled_timer_deadline: Option<Instant>,
     window_shown: bool,
     menu_open: bool,
     tray_icon: HICON,
@@ -355,6 +356,7 @@ impl WinHudState {
     }
 
     fn kill_timer(&mut self) {
+        self.scheduled_timer_deadline = None;
         if self.timer_armed {
             // SAFETY: killing timer on our owned HWND.
             unsafe {
@@ -367,6 +369,18 @@ impl WinHudState {
     fn update_timer(&mut self, now: Instant, utc_now: chrono::DateTime<Utc>) {
         match self.controller.next_frame_deadline(now, utc_now) {
             Some(deadline) => {
+                if self.timer_armed
+                    && self.scheduled_timer_deadline.is_some_and(|prev| {
+                        let diff = if prev >= deadline {
+                            prev.saturating_duration_since(deadline)
+                        } else {
+                            deadline.saturating_duration_since(prev)
+                        };
+                        diff <= Duration::from_millis(2)
+                    })
+                {
+                    return;
+                }
                 let ms = deadline
                     .saturating_duration_since(now)
                     .as_millis()
@@ -376,6 +390,7 @@ impl WinHudState {
                     SetTimer(self.hwnd, ANIM_TIMER_ID, ms, None);
                 }
                 self.timer_armed = true;
+                self.scheduled_timer_deadline = Some(deadline);
             }
             None => {
                 self.kill_timer();
@@ -551,6 +566,7 @@ pub fn run() -> Result<(), String> {
         engine_rx,
         tracking_leave: false,
         timer_armed: false,
+        scheduled_timer_deadline: None,
         window_shown: false,
         menu_open: false,
         tray_icon,
@@ -690,14 +706,18 @@ unsafe extern "system" fn wnd_proc(
             let (lx, ly) = state.cursor_logical();
             let now = Instant::now();
             let fx = state.controller.on_pointer_move(lx, ly, now);
-            state.sync_and_present(fx, now);
+            if fx.has_any_effect() {
+                state.sync_and_present(fx, now);
+            }
             0
         }
         WM_MOUSELEAVE => {
             state.tracking_leave = false;
             let now = Instant::now();
             let fx = state.controller.on_pointer_leave(now);
-            state.sync_and_present(fx, now);
+            if fx.has_any_effect() {
+                state.sync_and_present(fx, now);
+            }
             0
         }
         WM_LBUTTONDOWN => {

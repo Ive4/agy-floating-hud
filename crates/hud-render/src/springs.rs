@@ -403,9 +403,46 @@ impl FrameScheduler {
     /// 1 fps interval (elapsed timer text tick only).
     pub const INTERVAL_1FPS: Duration = Duration::from_secs(1);
 
+    /// Returns the periodic redraw interval when visible and continuously animating, or `None`.
+    pub fn periodic_interval(input: &FrameScheduleInput) -> Option<Duration> {
+        if !input.visible {
+            return None;
+        }
+        if input.spring_in_motion {
+            return Some(Self::INTERVAL_60FPS);
+        }
+        if input.active_count > 0 {
+            let uses_aurora_mesh = input.is_expanded
+                && input.style_mode == HudStyleMode::Aurora
+                && !matches!(
+                    input.collapsed_style,
+                    HudCollapsedStyle::E05 | HudCollapsedStyle::Island
+                );
+
+            if uses_aurora_mesh {
+                return Some(Self::INTERVAL_20FPS);
+            } else if input.timer_only_active {
+                return Some(Self::INTERVAL_1FPS);
+            } else {
+                return Some(Self::INTERVAL_15FPS);
+            }
+        }
+        None
+    }
+
     /// Computes the earliest deadline at which the HUD needs to render a new frame.
     /// Returns `None` (0 fps — UI thread fully parked) when hidden or completely idle.
     pub fn next_frame_deadline(now: Instant, input: &FrameScheduleInput) -> Option<Instant> {
+        Self::next_frame_deadline_anchored(now, now, input)
+    }
+
+    /// Computes the earliest wake-up deadline anchored to `last_frame_at` so external input
+    /// events (e.g. mouse motion) do not continuously push periodic frame deadlines forward.
+    pub fn next_frame_deadline_anchored(
+        now: Instant,
+        last_frame_at: Instant,
+        input: &FrameScheduleInput,
+    ) -> Option<Instant> {
         if !input.visible {
             return None;
         }
@@ -428,26 +465,8 @@ impl FrameScheduler {
             }
         }
 
-        if input.spring_in_motion {
-            consider(now + Self::INTERVAL_60FPS);
-            return earliest;
-        }
-
-        if input.active_count > 0 {
-            let uses_aurora_mesh = input.is_expanded
-                && input.style_mode == HudStyleMode::Aurora
-                && !matches!(
-                    input.collapsed_style,
-                    HudCollapsedStyle::E05 | HudCollapsedStyle::Island
-                );
-
-            if uses_aurora_mesh {
-                consider(now + Self::INTERVAL_20FPS);
-            } else if input.timer_only_active {
-                consider(now + Self::INTERVAL_1FPS);
-            } else {
-                consider(now + Self::INTERVAL_15FPS);
-            }
+        if let Some(interval) = Self::periodic_interval(input) {
+            consider((last_frame_at + interval).max(now));
         }
 
         earliest

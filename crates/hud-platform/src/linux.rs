@@ -518,8 +518,13 @@ fn run_x11_event_loop(
             effects.merge(controller.execute_menu_command(cmd, now));
         }
 
-        // 4. Advance animations / timers if due
-        effects.merge(controller.tick(now, utc_now));
+        // 4. Advance animations / timers only when deadline is reached
+        if controller
+            .next_frame_deadline(now, utc_now)
+            .is_some_and(|d| now >= d)
+        {
+            effects.merge(controller.tick(now, utc_now));
+        }
 
         // 5. Execute side effects
         effects.dispatch_to_engine(engine_handle);

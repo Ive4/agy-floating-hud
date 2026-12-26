@@ -44,6 +44,7 @@ pub struct ControllerEffects {
     pub visibility_changed: bool,
     pub window_moved: bool,
     pub menu_changed: bool,
+    pub timer_changed: bool,
     pub sound_to_play: Option<AlertSound>,
     pub focus_antigravity: bool,
     pub quit: bool,
@@ -59,6 +60,7 @@ impl ControllerEffects {
         self.visibility_changed |= other.visibility_changed;
         self.window_moved |= other.window_moved;
         self.menu_changed |= other.menu_changed;
+        self.timer_changed |= other.timer_changed;
         if other.sound_to_play.is_some() {
             self.sound_to_play = other.sound_to_play;
         }
@@ -74,6 +76,21 @@ impl ControllerEffects {
         if other.hardware_notch_changed.is_some() {
             self.hardware_notch_changed = other.hardware_notch_changed;
         }
+    }
+
+    pub fn has_any_effect(&self) -> bool {
+        self.needs_present
+            || self.visibility_changed
+            || self.window_moved
+            || self.menu_changed
+            || self.timer_changed
+            || self.sound_to_play.is_some()
+            || self.focus_antigravity
+            || self.quit
+            || self.persist_settings.is_some()
+            || self.clear_completed
+            || self.dismiss_session.is_some()
+            || self.hardware_notch_changed.is_some()
     }
 
     /// Forwards background engine mutations (`settings`, `clear`, `dismiss`, `notch`) to `EngineHandle`.
@@ -119,6 +136,7 @@ pub struct HudController {
     pointer_down: Option<PointerPressState>,
     started_at: Instant,
     last_step_at: Instant,
+    last_anim_frame_at: Instant,
     last_idle_dim_state: bool,
     dirty: bool,
     should_quit: bool,
@@ -161,6 +179,7 @@ impl HudController {
             pointer_down: None,
             started_at: now,
             last_step_at: now,
+            last_anim_frame_at: now,
             last_idle_dim_state: false,
             dirty: true,
             should_quit: false,
@@ -210,6 +229,14 @@ impl HudController {
 
     pub fn is_pointer_pressed(&self) -> bool {
         self.pointer_down.is_some()
+    }
+
+    pub fn is_pointer_engaged(&self) -> bool {
+        self.pointer_down.is_some()
+            || self.morph.pointer_inside
+            || self.morph.is_hover_arming
+            || self.morph.is_hovered
+            || self.hovered_target.is_some()
     }
 
     pub fn is_expanded(&self) -> bool {
@@ -291,6 +318,9 @@ impl HudController {
         let old_visible = self.snapshot.settings.visible;
         let old_settings = self.snapshot.settings.clone();
         let has_notch = self.has_hardware_notch();
+        let was_spring = self.morph.is_spring_in_motion();
+        let was_timer = self.morph.next_timer_deadline();
+        let was_active = self.snapshot.active_count() > 0;
 
         let new_clearable = snapshot.clearable_count();
         if new_clearable > self.prev_clearable_count {
@@ -319,6 +349,13 @@ impl HudController {
             &self.snapshot.settings,
             has_notch,
         );
+        self.sync_animation_clock(was_spring, was_active, now);
+        if was_spring != self.morph.is_spring_in_motion()
+            || was_timer != self.morph.next_timer_deadline()
+            || was_active != (self.snapshot.active_count() > 0)
+        {
+            effects.timer_changed = true;
+        }
 
         if old_visible != self.snapshot.settings.visible {
             effects.visibility_changed = true;
@@ -378,6 +415,9 @@ impl HudController {
         now: Instant,
     ) -> ControllerEffects {
         let mut effects = ControllerEffects::default();
+        let was_spring = self.morph.is_spring_in_motion();
+        let was_timer = self.morph.next_timer_deadline();
+        let was_active = self.snapshot.active_count() > 0;
 
         if let Some(mut press) = self.pointer_down {
             let dx = screen_x - press.press_screen.0;
@@ -385,6 +425,12 @@ impl HudController {
             if !press.is_dragging && dx.hypot(dy) > DRAG_THRESHOLD_PX {
                 press.is_dragging = true;
                 self.morph.cancel_pending_hover_for_drag();
+                self.sync_animation_clock(was_spring, was_active, now);
+                if was_spring != self.morph.is_spring_in_motion()
+                    || was_timer != self.morph.next_timer_deadline()
+                {
+                    effects.timer_changed = true;
+                }
                 self.dirty = true;
                 effects.needs_present = true;
             }
@@ -414,6 +460,12 @@ impl HudController {
 
         self.morph
             .set_hovering(inside, now, &self.snapshot.settings, has_notch);
+        self.sync_animation_clock(was_spring, was_active, now);
+        if was_spring != self.morph.is_spring_in_motion()
+            || was_timer != self.morph.next_timer_deadline()
+        {
+            effects.timer_changed = true;
+        }
 
         let next_hovered = if inside {
             let cx = screen_x - self.canvas_origin.0;
@@ -443,10 +495,19 @@ impl HudController {
         if self.is_dragging() {
             return effects;
         }
+        let was_spring = self.morph.is_spring_in_motion();
+        let was_timer = self.morph.next_timer_deadline();
+        let was_active = self.snapshot.active_count() > 0;
         let was_arming = self.morph.is_hover_arming;
         let has_notch = self.has_hardware_notch();
         self.morph
             .set_hovering(false, now, &self.snapshot.settings, has_notch);
+        self.sync_animation_clock(was_spring, was_active, now);
+        if was_spring != self.morph.is_spring_in_motion()
+            || was_timer != self.morph.next_timer_deadline()
+        {
+            effects.timer_changed = true;
+        }
 
         if self.hovered_target.is_some() || was_arming != self.morph.is_hover_arming {
             self.hovered_target = None;
@@ -554,12 +615,12 @@ impl HudController {
             HitTarget::CycleStyle => {
                 let next_style = self.snapshot.settings.resolved_style_mode().next_style();
                 self.snapshot.settings.style_mode = Some(next_style.as_str().to_string());
-                effects.merge(self.finalize_settings_mutation());
+                effects.merge(self.finalize_settings_mutation(now));
             }
             HitTarget::CycleTheme => {
                 let next_theme = self.snapshot.settings.resolved_theme().next_theme();
                 self.snapshot.settings.theme = Some(next_theme.as_str().to_string());
-                effects.merge(self.finalize_settings_mutation());
+                effects.merge(self.finalize_settings_mutation(now));
             }
             HitTarget::CycleCollapsed => {
                 let next_cs = self
@@ -568,14 +629,14 @@ impl HudController {
                     .resolved_collapsed_style_for(has_notch)
                     .next_style();
                 self.snapshot.settings.collapsed_style = Some(next_cs.as_str().to_string());
-                effects.merge(self.finalize_settings_mutation());
+                effects.merge(self.finalize_settings_mutation(now));
             }
             HitTarget::TogglePin => {
                 effects.merge(self.execute_menu_command(MenuCommand::TogglePinned, now));
             }
             HitTarget::HideHud => {
                 self.snapshot.settings.visible = false;
-                let mut fx = self.finalize_settings_mutation();
+                let mut fx = self.finalize_settings_mutation(now);
                 fx.visibility_changed = true;
                 effects.merge(fx);
             }
@@ -605,6 +666,7 @@ impl HudController {
         self.dirty = true;
         ControllerEffects {
             needs_present: true,
+            timer_changed: true,
             focus_antigravity: true,
             ..ControllerEffects::default()
         }
@@ -627,14 +689,21 @@ impl HudController {
         }
     }
 
-    fn finalize_settings_mutation(&mut self) -> ControllerEffects {
+    fn finalize_settings_mutation(&mut self, now: Instant) -> ControllerEffects {
         let has_notch = self.has_hardware_notch();
+        let was_spring = self.morph.is_spring_in_motion();
+        let was_timer = self.morph.next_timer_deadline();
+        let was_active = self.snapshot.active_count() > 0;
         self.snapshot.settings.normalize(has_notch);
         self.morph.set_pinned(
             self.snapshot.settings.pinned_expanded,
             &self.snapshot.settings,
             has_notch,
         );
+        self.sync_animation_clock(was_spring, was_active, now);
+        let timer_changed = was_spring != self.morph.is_spring_in_motion()
+            || was_timer != self.morph.next_timer_deadline()
+            || was_active != (self.snapshot.active_count() > 0);
         let moved = if !self.is_dragging() {
             self.recompute_placement()
         } else {
@@ -645,6 +714,7 @@ impl HudController {
             needs_present: true,
             window_moved: moved,
             menu_changed: true,
+            timer_changed,
             persist_settings: Some(self.snapshot.settings.clone()),
             ..ControllerEffects::default()
         }
@@ -652,54 +722,53 @@ impl HudController {
 
     /// Executes any command triggered from the right-click context menu or system tray menu.
     pub fn execute_menu_command(&mut self, cmd: MenuCommand, now: Instant) -> ControllerEffects {
-        let _ = now;
         match cmd {
             MenuCommand::ToggleVisible => {
                 self.snapshot.settings.visible = !self.snapshot.settings.visible;
-                let mut fx = self.finalize_settings_mutation();
+                let mut fx = self.finalize_settings_mutation(now);
                 fx.visibility_changed = true;
                 fx
             }
             MenuCommand::TogglePinned => {
                 self.snapshot.settings.pinned_expanded = !self.snapshot.settings.pinned_expanded;
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::ToggleSound => {
                 self.snapshot.settings.sound_enabled = !self.snapshot.settings.sound_enabled;
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::ToggleAutoDim => {
                 self.snapshot.settings.auto_dim_idle = !self.snapshot.settings.auto_dim_idle;
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::SelectStyleMode(style) => {
                 self.snapshot.settings.style_mode = Some(style.as_str().to_string());
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::SelectTheme(theme) => {
                 self.snapshot.settings.theme = Some(theme.as_str().to_string());
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::SelectCollapsedStyle(cs) => {
                 self.snapshot.settings.collapsed_style = Some(cs.as_str().to_string());
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::SelectHoverMorph(morph) => {
                 self.snapshot.settings.hover_morph = Some(morph.as_str().to_string());
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::SelectHoverDelayMs(ms) => {
                 self.snapshot.settings.hover_delay = Some(f64::from(ms) / 1000.0);
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::SelectPositionPreset(preset) => {
                 self.snapshot.settings.position_preset = preset.as_str().to_string();
                 clear_custom_anchors(&mut self.snapshot.settings);
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::SelectOpacityPct(pct) => {
                 self.snapshot.settings.opacity = f64::from(pct) / 100.0;
-                self.finalize_settings_mutation()
+                self.finalize_settings_mutation(now)
             }
             MenuCommand::ClearCompleted => self.perform_clear_completed(),
             MenuCommand::FocusAntigravity => ControllerEffects {
@@ -725,6 +794,12 @@ impl HudController {
             .as_secs_f64();
         self.last_step_at = now;
 
+        let schedule_before = self.build_schedule_input(now, utc_now);
+        let periodic_due = self.snapshot.settings.visible
+            && self.snapshot.active_count() > 0
+            && FrameScheduler::periodic_interval(&schedule_before)
+                .is_some_and(|interval| now >= self.last_anim_frame_at + interval);
+
         if let Some(expires) = self.flash_banner_expires_at {
             if now >= expires {
                 self.flash_banner = None;
@@ -749,7 +824,8 @@ impl HudController {
             }
         }
 
-        if self.morph.step(now, dt, &self.snapshot.settings) {
+        let spring_changed = self.morph.step(now, dt, &self.snapshot.settings);
+        if spring_changed {
             self.dirty = true;
         }
 
@@ -765,8 +841,12 @@ impl HudController {
             self.dirty = true;
         }
 
-        if self.snapshot.settings.visible && self.snapshot.active_count() > 0 {
+        if periodic_due {
             self.dirty = true;
+        }
+
+        if spring_changed || periodic_due {
+            self.last_anim_frame_at = now;
         }
 
         if self.dirty {
@@ -775,9 +855,17 @@ impl HudController {
         effects
     }
 
-    /// Computes the exact next wake-up deadline via `FrameScheduler::next_frame_deadline`.
-    /// Returns `None` (**0 fps idle**) when hidden or completely idle with settled springs.
-    pub fn next_frame_deadline(&self, now: Instant, utc_now: DateTime<Utc>) -> Option<Instant> {
+    fn sync_animation_clock(&mut self, was_spring: bool, was_active: bool, now: Instant) {
+        if !was_spring && self.morph.is_spring_in_motion() {
+            self.last_step_at = now;
+            self.last_anim_frame_at = now;
+        }
+        if !was_active && self.snapshot.active_count() > 0 {
+            self.last_anim_frame_at = now;
+        }
+    }
+
+    fn build_schedule_input(&self, now: Instant, utc_now: DateTime<Utc>) -> FrameScheduleInput {
         let has_notch = self.has_hardware_notch();
         let collapsed_style = self
             .snapshot
@@ -824,7 +912,7 @@ impl HudController {
             }
         }
 
-        let input = FrameScheduleInput {
+        FrameScheduleInput {
             visible: self.snapshot.settings.visible,
             active_count,
             timer_only_active,
@@ -835,9 +923,14 @@ impl HudController {
             has_flash_banner: self.flash_banner.is_some(),
             flash_banner_expires_at: self.flash_banner_expires_at,
             next_state_timer,
-        };
+        }
+    }
 
-        FrameScheduler::next_frame_deadline(now, &input)
+    /// Computes the exact next wake-up deadline via `FrameScheduler::next_frame_deadline_anchored`.
+    /// Returns `None` (**0 fps idle**) when hidden or completely idle with settled springs.
+    pub fn next_frame_deadline(&self, now: Instant, utc_now: DateTime<Utc>) -> Option<Instant> {
+        let input = self.build_schedule_input(now, utc_now);
+        FrameScheduler::next_frame_deadline_anchored(now, self.last_anim_frame_at, &input)
     }
 
     /// Re-renders the HUD frame only when dirty (or no frame exists yet), returning the frame.
@@ -1112,5 +1205,91 @@ mod tests {
         let quit_fx = ctrl.execute_menu_command(MenuCommand::Quit, t);
         assert!(quit_fx.quit);
         assert!(ctrl.should_quit());
+    }
+
+    #[test]
+    fn pointer_motion_does_not_starve_deadline_or_teleport_after_idle() {
+        let tmp = TempDir::new().unwrap();
+        let (mut ctrl, t0, utc_now) = make_test_controller(&tmp);
+
+        // Start collapsed and completely idle
+        let mut snap = ctrl.snapshot().clone();
+        snap.sessions.clear();
+        snap.settings.pinned_expanded = false;
+        ctrl.apply_engine_snapshot(snap, t0);
+
+        let mut t = t0;
+        for _ in 0..180 {
+            t += Duration::from_millis(16);
+            ctrl.tick(t, utc_now);
+        }
+        ctrl.render_if_needed(t, utc_now);
+        assert_eq!(ctrl.next_frame_deadline(t, utc_now), None);
+
+        // Sit completely idle for 5 seconds, then hover into the collapsed beacon
+        let hover_t = t + Duration::from_secs(5);
+        let origin = ctrl.canvas_origin();
+        let active = ctrl.last_frame().unwrap().active_rect;
+        let (hx, hy) = (origin.0 + active.mid_x(), origin.1 + active.mid_y());
+
+        let enter_fx = ctrl.on_pointer_move(hx, hy, hover_t);
+        assert!(enter_fx.timer_changed);
+        let deadline_0 = ctrl
+            .next_frame_deadline(hover_t, utc_now)
+            .expect("hover arming must schedule frame");
+
+        // Moving pointer repeatedly within the beacon MUST NOT push the deadline forward
+        let move_t1 = hover_t + Duration::from_millis(4);
+        ctrl.on_pointer_move(hx + 2.0, hy + 1.0, move_t1);
+        let move_t2 = hover_t + Duration::from_millis(8);
+        ctrl.on_pointer_move(hx - 1.0, hy + 2.0, move_t2);
+        assert_eq!(
+            ctrl.next_frame_deadline(move_t2, utc_now),
+            Some(deadline_0),
+            "pointer moves must not push spring deadline forward"
+        );
+
+        // First tick 16ms after hover must integrate ~16ms (smooth), NOT a 250ms idle teleport!
+        let tick_t = hover_t + Duration::from_millis(16);
+        ctrl.tick(tick_t, utc_now);
+        assert!(
+            ctrl.morph.width_progress() > 0.0 && ctrl.morph.width_progress() < 0.12,
+            "expected smooth first step after 5s idle, got width_progress={}",
+            ctrl.morph.width_progress()
+        );
+    }
+
+    #[test]
+    fn early_tick_with_active_session_does_not_force_redraw() {
+        let tmp = TempDir::new().unwrap();
+        let (mut ctrl, t0, utc_now) = make_test_controller(&tmp);
+
+        // Unpin so springs settle cleanly, keep 1 active session
+        let mut snap = ctrl.snapshot().clone();
+        snap.settings.pinned_expanded = false;
+        snap.settings.collapsed_style = Some("e01".to_string());
+        snap.sessions
+            .retain(|s| s.phase == SessionPhase::RunningTool);
+        ctrl.apply_engine_snapshot(snap, t0);
+
+        let mut t = t0;
+        for _ in 0..180 {
+            t += Duration::from_millis(16);
+            ctrl.tick(t, utc_now);
+        }
+        // Perform the active render at `t`
+        ctrl.render_if_needed(t, utc_now);
+        assert!(!ctrl.morph.is_spring_in_motion());
+
+        // Calling tick 1ms later (well before 15fps interval) MUST NOT set needs_present
+        let early_fx = ctrl.tick(t + Duration::from_millis(1), utc_now);
+        assert!(
+            !early_fx.needs_present,
+            "early tick while active_count > 0 must not repaint before interval elapses"
+        );
+
+        // Calling tick after 15fps interval (~70ms) MUST trigger repaint
+        let due_fx = ctrl.tick(t + Duration::from_millis(70), utc_now);
+        assert!(due_fx.needs_present);
     }
 }

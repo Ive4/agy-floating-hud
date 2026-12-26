@@ -426,7 +426,7 @@ pub fn draw_soft_shadow<F>(
     if color.a <= 0.002 || blur_radius <= 0.01 {
         return;
     }
-    let steps = 10usize;
+    let steps = 5usize;
     let base_alpha = color.a;
     for i in (0..steps).rev() {
         let t = (i as f32 + 1.0) / steps as f32;
@@ -466,12 +466,11 @@ pub fn fill_linear_gradient(
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut paint = Paint {
+        let paint = Paint {
             shader,
             anti_alias: true,
             ..Paint::default()
         };
-        paint.force_hq_pipeline = true;
         pixmap.fill_path(
             path,
             &paint,
@@ -510,7 +509,6 @@ pub fn fill_radial_gradient(
         let paint = Paint {
             shader,
             anti_alias: true,
-            force_hq_pipeline: true,
             ..Paint::default()
         };
         pixmap.fill_path(

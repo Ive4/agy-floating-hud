@@ -590,4 +590,67 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn text_engine_cache_consistency_across_eviction() {
+        let mut te = TextEngine::new();
+        let sample = "重构跨平台 Rust 渲染引擎：缓存命中与淘汰一致性校验 123456";
+        let m1 = te.measure_text(sample, 12.0, FontStyle::UiMedium);
+        let t1 = te.truncate_single_line(sample, 100.0, 12.0, FontStyle::UiMedium);
+
+        // Repeated cache hit matches exactly
+        let m2 = te.measure_text(sample, 12.0, FontStyle::UiMedium);
+        let t2 = te.truncate_single_line(sample, 100.0, 12.0, FontStyle::UiMedium);
+        assert_eq!(m1, m2);
+        assert_eq!(t1, t2);
+        assert!(t1.ends_with('…'));
+
+        // Exceed MAX_TEXT_CACHE_ENTRIES (512) to force eviction
+        for i in 0..600 {
+            let s = format!("cache-entry-{i}-中文测试");
+            let _ = te.measure_text(&s, 11.0, FontStyle::UiRegular);
+            let _ = te.truncate_single_line(&s, 72.0, 11.0, FontStyle::UiRegular);
+        }
+
+        // Post-eviction recomputation matches original results exactly
+        let m3 = te.measure_text(sample, 12.0, FontStyle::UiMedium);
+        let t3 = te.truncate_single_line(sample, 100.0, 12.0, FontStyle::UiMedium);
+        assert_eq!(m1, m3);
+        assert_eq!(t1, t3);
+    }
+
+    #[test]
+    fn frame_scheduler_anchored_deadline_prevents_starvation() {
+        let t0 = Instant::now();
+        let input = FrameScheduleInput {
+            visible: true,
+            active_count: 1,
+            timer_only_active: false,
+            is_expanded: true,
+            style_mode: HudStyleMode::Aurora,
+            collapsed_style: HudCollapsedStyle::E01,
+            spring_in_motion: true,
+            has_flash_banner: false,
+            flash_banner_expires_at: None,
+            next_state_timer: None,
+        };
+
+        let expected = t0 + FrameScheduler::INTERVAL_60FPS;
+        assert_eq!(
+            FrameScheduler::next_frame_deadline_anchored(t0, t0, &input),
+            Some(expected)
+        );
+        // Advancing `now` by 5ms must NOT push the periodic deadline forward
+        let t1 = t0 + Duration::from_millis(5);
+        assert_eq!(
+            FrameScheduler::next_frame_deadline_anchored(t1, t0, &input),
+            Some(expected)
+        );
+        // Once past deadline, it clamps to `now`
+        let t2 = t0 + Duration::from_millis(30);
+        assert_eq!(
+            FrameScheduler::next_frame_deadline_anchored(t2, t0, &input),
+            Some(t2)
+        );
+    }
 }

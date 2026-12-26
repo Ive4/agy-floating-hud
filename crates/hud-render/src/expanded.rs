@@ -60,6 +60,7 @@ pub struct ExpandedRenderContext<'a> {
     pub alpha_mul: f32,
     pub content_alpha: f32,
     pub interactive: bool,
+    pub draw_backdrop: bool,
 }
 
 /// Precomputed vertical metrics for the expanded panel so morph interpolation and
@@ -228,44 +229,46 @@ fn draw_notch_expanded_drawer(
     let bottom_r = 24.0f32;
     let cosmos = ThemePalette::for_theme(HudTheme::Cosmos);
 
-    draw_soft_shadow(
-        pixmap,
-        scale,
-        Rgba::black(0.40 * ctx.alpha_mul),
-        14.0,
-        0.0,
-        5.0,
-        |e| {
-            notch_meniscus_path(
-                RectF::new(
-                    rect.x - e * 0.55,
-                    rect.y,
-                    rect.width + e * 1.1,
-                    rect.height + e * 0.65,
-                ),
-                shoulder,
-                bottom_r,
-            )
-        },
-    );
-
-    if let Some(bg) = notch_meniscus_path(rect, shoulder, bottom_r) {
-        fill_solid(pixmap, &bg, Rgba::black(ctx.alpha_mul), scale);
-    }
-    let rim_col = if ctx.waiting_count > 0 {
-        Rgba::new(1.00, 0.78, 0.22, 0.66)
-    } else {
-        Rgba::white(0.18)
-    };
-    if let Some(rim) = notch_meniscus_rim_path(rect.inset(0.45, 0.0), shoulder, bottom_r) {
-        stroke_solid(
+    if ctx.draw_backdrop {
+        draw_soft_shadow(
             pixmap,
-            &rim,
-            rim_col.mul_alpha(ctx.alpha_mul),
-            0.95,
-            LineCap::Round,
             scale,
+            Rgba::black(0.40 * ctx.alpha_mul),
+            14.0,
+            0.0,
+            5.0,
+            |e| {
+                notch_meniscus_path(
+                    RectF::new(
+                        rect.x - e * 0.55,
+                        rect.y,
+                        rect.width + e * 1.1,
+                        rect.height + e * 0.65,
+                    ),
+                    shoulder,
+                    bottom_r,
+                )
+            },
         );
+
+        if let Some(bg) = notch_meniscus_path(rect, shoulder, bottom_r) {
+            fill_solid(pixmap, &bg, Rgba::black(ctx.alpha_mul), scale);
+        }
+        let rim_col = if ctx.waiting_count > 0 {
+            Rgba::new(1.00, 0.78, 0.22, 0.66)
+        } else {
+            Rgba::white(0.18)
+        };
+        if let Some(rim) = notch_meniscus_rim_path(rect.inset(0.45, 0.0), shoulder, bottom_r) {
+            stroke_solid(
+                pixmap,
+                &rim,
+                rim_col.mul_alpha(ctx.alpha_mul),
+                0.95,
+                LineCap::Round,
+                scale,
+            );
+        }
     }
 
     if ctx.interactive {
@@ -403,38 +406,40 @@ fn draw_island_expanded_drawer(
     let radius = 24.0f32;
     let cosmos = ThemePalette::for_theme(HudTheme::Cosmos);
 
-    draw_soft_shadow(
-        pixmap,
-        scale,
-        Rgba::black(0.42 * ctx.alpha_mul),
-        15.0,
-        0.0,
-        7.0,
-        |e| build_rounded_rect_path(rect.inset(-e, -e), radius + e),
-    );
+    if ctx.draw_backdrop {
+        draw_soft_shadow(
+            pixmap,
+            scale,
+            Rgba::black(0.42 * ctx.alpha_mul),
+            15.0,
+            0.0,
+            7.0,
+            |e| build_rounded_rect_path(rect.inset(-e, -e), radius + e),
+        );
 
-    if let Some(bg) = build_rounded_rect_path(rect, radius) {
-        fill_solid(
-            pixmap,
-            &bg,
-            Rgba::new(0.03, 0.04, 0.07, ctx.alpha_mul),
-            scale,
-        );
-    }
-    if let Some(border) = build_rounded_rect_path(rect.inset(0.5, 0.5), radius - 0.5) {
-        let bcol = if ctx.needs_attention {
-            ctx.attention_color.with_alpha(0.75)
-        } else {
-            Rgba::white(0.18)
-        };
-        stroke_solid(
-            pixmap,
-            &border,
-            bcol.mul_alpha(ctx.alpha_mul),
-            1.0,
-            LineCap::Round,
-            scale,
-        );
+        if let Some(bg) = build_rounded_rect_path(rect, radius) {
+            fill_solid(
+                pixmap,
+                &bg,
+                Rgba::new(0.03, 0.04, 0.07, ctx.alpha_mul),
+                scale,
+            );
+        }
+        if let Some(border) = build_rounded_rect_path(rect.inset(0.5, 0.5), radius - 0.5) {
+            let bcol = if ctx.needs_attention {
+                ctx.attention_color.with_alpha(0.75)
+            } else {
+                Rgba::white(0.18)
+            };
+            stroke_solid(
+                pixmap,
+                &border,
+                bcol.mul_alpha(ctx.alpha_mul),
+                1.0,
+                LineCap::Round,
+                scale,
+            );
+        }
     }
 
     if ctx.interactive {
@@ -475,70 +480,72 @@ fn draw_card_expanded(
     let radius = if is_aurora { 20.0 } else { 18.0 };
     let palette = ThemePalette::for_theme(ctx.effective_theme);
 
-    draw_soft_shadow(
-        pixmap,
-        scale,
-        Rgba::black(0.36 * ctx.alpha_mul),
-        14.0,
-        0.0,
-        7.0,
-        |e| build_rounded_rect_path(rect.inset(-e, -e), radius + e),
-    );
+    if ctx.draw_backdrop {
+        draw_soft_shadow(
+            pixmap,
+            scale,
+            Rgba::black(0.36 * ctx.alpha_mul),
+            14.0,
+            0.0,
+            7.0,
+            |e| build_rounded_rect_path(rect.inset(-e, -e), radius + e),
+        );
 
-    if let Some(path) = build_rounded_rect_path(rect, radius) {
-        if is_aurora {
-            let mesh_op = (0.68 + 0.26 * ctx.norm_op).clamp(0.0, 1.0) * ctx.alpha_mul;
-            draw_living_aurora_mesh(
+        if let Some(path) = build_rounded_rect_path(rect, radius) {
+            if is_aurora {
+                let mesh_op = (0.68 + 0.26 * ctx.norm_op).clamp(0.0, 1.0) * ctx.alpha_mul;
+                draw_living_aurora_mesh(
+                    pixmap,
+                    rect,
+                    &path,
+                    ctx.active_count > 0,
+                    ctx.anim_time_secs,
+                    mesh_op,
+                    scale,
+                );
+            } else {
+                let glow_alpha = if palette.is_light { 0.16 } else { 0.13 };
+                fill_vector_glass(
+                    pixmap,
+                    &path,
+                    rect,
+                    palette.glass_gradient,
+                    palette.is_light,
+                    ctx.blur_alpha,
+                    ctx.tint_alpha,
+                    Some((palette.swatch_color.with_alpha(glow_alpha), 210.0)),
+                    ctx.alpha_mul,
+                    scale,
+                );
+            }
+        }
+
+        if let Some(border_path) = build_rounded_rect_path(rect.inset(0.5, 0.5), radius - 0.5) {
+            let (colors, lw) = if ctx.needs_attention {
+                (
+                    [
+                        ctx.attention_color.with_alpha(0.82),
+                        ctx.attention_color.with_alpha(0.28),
+                    ],
+                    1.2,
+                )
+            } else if is_aurora {
+                ([Rgba::white(0.32), Rgba::new(0.43, 0.91, 0.72, 0.20)], 1.0)
+            } else {
+                (palette.outer_border, 1.0)
+            };
+            stroke_linear_gradient(
                 pixmap,
+                &border_path,
                 rect,
-                &path,
-                ctx.active_count > 0,
-                ctx.anim_time_secs,
-                mesh_op,
-                scale,
-            );
-        } else {
-            let glow_alpha = if palette.is_light { 0.16 } else { 0.13 };
-            fill_vector_glass(
-                pixmap,
-                &path,
-                rect,
-                palette.glass_gradient,
-                palette.is_light,
-                ctx.blur_alpha,
-                ctx.tint_alpha,
-                Some((palette.swatch_color.with_alpha(glow_alpha), 210.0)),
-                ctx.alpha_mul,
+                [
+                    colors[0].mul_alpha(ctx.alpha_mul),
+                    colors[1].mul_alpha(ctx.alpha_mul),
+                ],
+                lw,
                 scale,
             );
         }
-    }
-
-    if let Some(border_path) = build_rounded_rect_path(rect.inset(0.5, 0.5), radius - 0.5) {
-        let (colors, lw) = if ctx.needs_attention {
-            (
-                [
-                    ctx.attention_color.with_alpha(0.82),
-                    ctx.attention_color.with_alpha(0.28),
-                ],
-                1.2,
-            )
-        } else if is_aurora {
-            ([Rgba::white(0.32), Rgba::new(0.43, 0.91, 0.72, 0.20)], 1.0)
-        } else {
-            (palette.outer_border, 1.0)
-        };
-        stroke_linear_gradient(
-            pixmap,
-            &border_path,
-            rect,
-            [
-                colors[0].mul_alpha(ctx.alpha_mul),
-                colors[1].mul_alpha(ctx.alpha_mul),
-            ],
-            lw,
-            scale,
-        );
     }
 
     if ctx.interactive {

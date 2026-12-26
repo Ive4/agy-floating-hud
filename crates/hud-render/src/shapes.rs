@@ -879,7 +879,6 @@ pub fn draw_glass_progress_wash(
         let paint = Paint {
             shader,
             anti_alias: true,
-            force_hq_pipeline: true,
             ..Paint::default()
         };
         pixmap.fill_path(
@@ -1020,7 +1019,6 @@ fn draw_masked_radial(
         let paint = Paint {
             shader,
             anti_alias: true,
-            force_hq_pipeline: true,
             ..Paint::default()
         };
         pixmap.fill_path(

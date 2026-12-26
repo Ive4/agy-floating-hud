@@ -214,6 +214,7 @@ define_class!(
         fn on_anim_timer(&self, _timer: Option<&NSTimer>) {
             MacRuntime::with_active(|rt| {
                 rt.anim_timer = None;
+                rt.scheduled_timer_deadline = None;
                 let now = Instant::now();
                 let fx = rt.controller.tick(now, Utc::now());
                 rt.sync_and_present(fx, now);
@@ -277,8 +278,12 @@ struct MacRuntime {
     wake_alive: Arc<AtomicBool>,
     primary_screen_height: f64,
     global_monitor: Option<Retained<AnyObject>>,
-    local_monitor: Option<Retained<AnyObject>>,
     anim_timer: Option<Retained<NSTimer>>,
+    scheduled_timer_deadline: Option<Instant>,
+    last_panel_level: Option<NSWindowLevel>,
+    last_panel_frame: Option<NSRect>,
+    last_panel_visible: bool,
+    last_ignores_mouse: bool,
     is_context_menu_open: bool,
     _singleton: SingletonGuard,
 }
@@ -298,6 +303,13 @@ impl MacRuntime {
         (p.x as f32, (self.primary_screen_height - p.y) as f32)
     }
 
+    fn set_ignores_mouse_cached(&mut self, ignore: bool) {
+        if self.last_ignores_mouse != ignore {
+            self.panel.setIgnoresMouseEvents(ignore);
+            self.last_ignores_mouse = ignore;
+        }
+    }
+
     fn drain_engine_updates(&mut self, now: Instant) -> ControllerEffects {
         let mut fx = ControllerEffects::default();
         while let Ok(EngineUpdate::Snapshot(snap)) = self.engine_rx.try_recv() {
@@ -307,34 +319,31 @@ impl MacRuntime {
     }
 
     fn evaluate_mouse_hover_only(&mut self) {
-        if !self.controller.is_visible() || !self.panel.isVisible() {
-            if !self.panel.ignoresMouseEvents() {
-                self.panel.setIgnoresMouseEvents(true);
-            }
+        if !self.controller.is_visible() || !self.last_panel_visible {
+            self.set_ignores_mouse_cached(true);
             return;
         }
         if self.is_context_menu_open
             || self.controller.is_dragging()
-            || ((NSEvent::pressedMouseButtons() & 1) != 0 && !self.panel.ignoresMouseEvents())
+            || ((NSEvent::pressedMouseButtons() & 1) != 0 && !self.last_ignores_mouse)
         {
             return;
         }
         let (mx, my) = self.mouse_top_down();
         let inside = self.controller.is_screen_point_in_hit_zone(mx, my);
-        let desired_ignore = !inside;
-        if self.panel.ignoresMouseEvents() != desired_ignore {
-            self.panel.setIgnoresMouseEvents(desired_ignore);
-        }
+        self.set_ignores_mouse_cached(!inside);
     }
 
     fn handle_pointer_motion(&mut self) {
-        if !self.controller.is_visible() || !self.panel.isVisible() {
-            if !self.panel.ignoresMouseEvents() {
-                self.panel.setIgnoresMouseEvents(true);
+        if !self.controller.is_visible() || !self.last_panel_visible {
+            self.set_ignores_mouse_cached(true);
+            if self.controller.is_pointer_engaged() {
+                let now = Instant::now();
+                let fx = self.controller.on_pointer_leave(now);
+                if fx.has_any_effect() {
+                    self.sync_and_present(fx, now);
+                }
             }
-            let now = Instant::now();
-            let fx = self.controller.on_pointer_leave(now);
-            self.sync_and_present(fx, now);
             return;
         }
         if self.is_context_menu_open {
@@ -342,10 +351,23 @@ impl MacRuntime {
         }
 
         let (mx, my) = self.mouse_top_down();
+        let dragging = self.controller.is_dragging();
+        let inside = self.controller.is_screen_point_in_hit_zone(mx, my);
+
+        // Fast path: cursor moving outside the HUD while disengaged does zero clock, render, or timer work.
+        if !dragging && !inside && !self.controller.is_pointer_engaged() {
+            self.set_ignores_mouse_cached(true);
+            return;
+        }
+
         let now = Instant::now();
         let fx = self.controller.on_pointer_move(mx, my, now);
-        self.evaluate_mouse_hover_only();
-        self.sync_and_present(fx, now);
+        if !dragging && ((NSEvent::pressedMouseButtons() & 1) == 0 || self.last_ignores_mouse) {
+            self.set_ignores_mouse_cached(!inside);
+        }
+        if fx.has_any_effect() {
+            self.sync_and_present(fx, now);
+        }
     }
 
     fn handle_pointer_exit(&mut self) {
@@ -355,25 +377,31 @@ impl MacRuntime {
         let now = Instant::now();
         let fx = self.controller.on_pointer_leave(now);
         self.evaluate_mouse_hover_only();
-        self.sync_and_present(fx, now);
+        if fx.has_any_effect() {
+            self.sync_and_present(fx, now);
+        }
     }
 
     fn handle_left_mouse_down(&mut self) {
         if self.is_context_menu_open {
             return;
         }
-        self.panel.setIgnoresMouseEvents(false);
+        self.set_ignores_mouse_cached(false);
         let (mx, my) = self.mouse_top_down();
         let now = Instant::now();
         let fx = self.controller.on_pointer_down(mx, my);
-        self.sync_and_present(fx, now);
+        if fx.has_any_effect() {
+            self.sync_and_present(fx, now);
+        }
     }
 
     fn handle_left_mouse_up(&mut self) {
         let (mx, my) = self.mouse_top_down();
         let now = Instant::now();
         let fx = self.controller.on_pointer_up(mx, my, now);
-        self.sync_and_present(fx, now);
+        if fx.has_any_effect() {
+            self.sync_and_present(fx, now);
+        }
         self.evaluate_mouse_hover_only();
     }
 
@@ -395,8 +423,11 @@ impl MacRuntime {
         }
 
         if !self.controller.is_visible() {
-            self.panel.setIgnoresMouseEvents(true);
-            self.panel.orderOut(None);
+            self.set_ignores_mouse_cached(true);
+            if self.last_panel_visible {
+                self.panel.orderOut(None);
+                self.last_panel_visible = false;
+            }
             self.invalidate_timer();
             return;
         }
@@ -407,8 +438,9 @@ impl MacRuntime {
         } else {
             NSStatusWindowLevel
         };
-        if self.panel.level() != target_level {
+        if self.last_panel_level != Some(target_level) {
             self.panel.setLevel(target_level);
+            self.last_panel_level = Some(target_level);
         }
 
         // Update fixed 500x600 panel position in Cocoa bottom-up coordinates
@@ -420,34 +452,55 @@ impl MacRuntime {
             NSPoint::new(f64::from(cx).round(), cocoa_origin_y.round()),
             NSSize::new(cw, ch),
         );
-        if self.panel.frame() != target_frame {
+        if self.last_panel_frame != Some(target_frame) {
             self.panel
-                .setFrame_display_animate(target_frame, true, false);
+                .setFrame_display_animate(target_frame, false, false);
+            self.last_panel_frame = Some(target_frame);
         }
 
         // Render and upload tight CGImage to child CALayer (zero NSVisualEffectView / NSHostingView)
+        let mut presented = false;
         if let Some(frame) = self.controller.render_if_needed(now, utc_now) {
             present_calayer(&self.hud_layer, frame);
+            presented = true;
         }
 
-        if !self.panel.isVisible() {
+        if !self.last_panel_visible {
             self.panel.orderFrontRegardless();
+            self.last_panel_visible = true;
         }
-        self.evaluate_mouse_hover_only();
+        if presented || effects.needs_present || effects.visibility_changed || effects.window_moved
+        {
+            self.evaluate_mouse_hover_only();
+        }
         self.reschedule_timer(now, utc_now);
     }
 
     fn invalidate_timer(&mut self) {
+        self.scheduled_timer_deadline = None;
         if let Some(timer) = self.anim_timer.take() {
             timer.invalidate();
         }
     }
 
     fn reschedule_timer(&mut self, now: Instant, utc_now: chrono::DateTime<Utc>) {
-        self.invalidate_timer();
         let Some(deadline) = self.controller.next_frame_deadline(now, utc_now) else {
+            self.invalidate_timer();
             return;
         };
+        if self.anim_timer.is_some()
+            && self.scheduled_timer_deadline.is_some_and(|prev| {
+                let diff = if prev >= deadline {
+                    prev.saturating_duration_since(deadline)
+                } else {
+                    deadline.saturating_duration_since(prev)
+                };
+                diff <= Duration::from_millis(2)
+            })
+        {
+            return;
+        }
+        self.invalidate_timer();
         let secs = deadline
             .saturating_duration_since(now)
             .as_secs_f64()
@@ -469,6 +522,7 @@ impl MacRuntime {
             run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
         }
         self.anim_timer = Some(timer);
+        self.scheduled_timer_deadline = Some(deadline);
     }
 }
 
@@ -594,30 +648,14 @@ fn setup_runtime(mtm: MainThreadMarker, delegate: &MacAppDelegate) {
         );
     }
 
-    // Event-only global & local NSEvent monitors (ZERO 25Hz hoverPollTimer!)
-    let global_mask = NSEventMask::MouseMoved
-        | NSEventMask::LeftMouseDragged
-        | NSEventMask::LeftMouseDown
-        | NSEventMask::LeftMouseUp;
+    // Event-only global NSEvent monitor (ZERO 25Hz hoverPollTimer, no duplicate local monitor)
+    let global_mask =
+        NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
     let global_block = RcBlock::new(|_event: NonNull<NSEvent>| {
         MacRuntime::with_active(|rt| rt.handle_pointer_motion());
     });
     let global_monitor =
         NSEvent::addGlobalMonitorForEventsMatchingMask_handler(global_mask, &global_block);
-
-    let local_mask = NSEventMask::MouseMoved
-        | NSEventMask::LeftMouseDragged
-        | NSEventMask::LeftMouseDown
-        | NSEventMask::LeftMouseUp
-        | NSEventMask::MouseEntered
-        | NSEventMask::MouseExited;
-    let local_block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
-        MacRuntime::with_active(|rt| rt.evaluate_mouse_hover_only());
-        event.as_ptr()
-    });
-    // SAFETY: returning the original non-null `NSEvent` pointer unmodified.
-    let local_monitor =
-        unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(local_mask, &local_block) };
 
     let now = Instant::now();
     let controller = HudController::new(&paths, initial_snapshot, displays, now);
@@ -635,8 +673,12 @@ fn setup_runtime(mtm: MainThreadMarker, delegate: &MacAppDelegate) {
         wake_alive,
         primary_screen_height,
         global_monitor,
-        local_monitor,
         anim_timer: None,
+        scheduled_timer_deadline: None,
+        last_panel_level: Some(NSStatusWindowLevel),
+        last_panel_frame: Some(initial_rect),
+        last_panel_visible: false,
+        last_ignores_mouse: true,
         is_context_menu_open: false,
         _singleton: singleton,
     };
@@ -662,12 +704,6 @@ fn teardown_and_terminate(mtm: MainThreadMarker) {
         rt.invalidate_timer();
         if let Some(mon) = rt.global_monitor.take() {
             // SAFETY: removing monitor token returned by `addGlobalMonitorForEventsMatchingMask_handler`.
-            unsafe {
-                NSEvent::removeMonitor(&mon);
-            }
-        }
-        if let Some(mon) = rt.local_monitor.take() {
-            // SAFETY: removing monitor token returned by `addLocalMonitorForEventsMatchingMask_handler`.
             unsafe {
                 NSEvent::removeMonitor(&mon);
             }
@@ -825,15 +861,15 @@ fn populate_nsmenu(
     }
 }
 
-unsafe extern "C-unwind" fn release_rgba_vec(
+unsafe extern "C-unwind" fn release_rgba_arc(
     info: *mut c_void,
     _data: NonNull<c_void>,
     _size: usize,
 ) {
     if !info.is_null() {
-        // SAFETY: `info` was created via `Box::into_raw(Box::new(rgba_pixels))` in `present_calayer`.
+        // SAFETY: `info` was created via `Arc::into_raw(Arc::clone(&frame.rgba_pixels))` in `present_calayer`.
         unsafe {
-            drop(Box::from_raw(info.cast::<Vec<u8>>()));
+            drop(Arc::from_raw(info.cast::<Vec<u8>>()));
         }
     }
 }
@@ -846,18 +882,18 @@ fn present_calayer(layer: &CALayer, frame: &RenderFrame) {
         return;
     }
 
-    let boxed_pixels = Box::new(frame.rgba_pixels.clone());
-    let data_ptr = boxed_pixels.as_ptr().cast::<c_void>();
-    let data_len = boxed_pixels.len();
-    let info_ptr = Box::into_raw(boxed_pixels).cast::<c_void>();
+    let pixels_arc = Arc::clone(&frame.rgba_pixels);
+    let data_ptr = pixels_arc.as_ptr().cast::<c_void>();
+    let data_len = pixels_arc.len();
+    let info_ptr = Arc::into_raw(pixels_arc).cast_mut().cast::<c_void>();
 
-    // SAFETY: `data_ptr` lives inside `boxed_pixels` until CoreGraphics calls `release_rgba_vec`.
+    // SAFETY: `data_ptr` lives inside `pixels_arc` until CoreGraphics calls `release_rgba_arc`.
     let Some(provider) = (unsafe {
-        CGDataProvider::with_data(info_ptr, data_ptr, data_len, Some(release_rgba_vec))
+        CGDataProvider::with_data(info_ptr, data_ptr, data_len, Some(release_rgba_arc))
     }) else {
-        // SAFETY: provider creation failed, reclaim allocation to prevent leak.
+        // SAFETY: provider creation failed, reclaim Arc strong count to prevent leak.
         unsafe {
-            drop(Box::from_raw(info_ptr.cast::<Vec<u8>>()));
+            drop(Arc::from_raw(info_ptr.cast::<Vec<u8>>()));
         }
         return;
     };
