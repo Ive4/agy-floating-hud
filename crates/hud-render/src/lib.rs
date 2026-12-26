@@ -722,9 +722,9 @@ mod tests {
             }
             let hits = renderer.morph_cache_hits() - hits_before;
             assert!(
-            hits >= 18,
-            "expected >=18 {style} morph cache hits across 20 frames, got {hits}"
-        );
+                hits >= 18,
+                "expected >=18 {style} morph cache hits across 20 frames, got {hits}"
+            );
         }
         assert!(renderer.has_morph_cache());
         renderer.clear_morph_cache();
@@ -753,9 +753,15 @@ mod tests {
         };
 
         // Active non-waiting -> Some(GpuStarOverlay) inside active_rect
-        for (style_name, display) in [("e05", notch_display), ("e05", flat_display), ("e01", flat_display)] {
+        for (style_name, display) in [
+            ("e05", notch_display),
+            ("e05", flat_display),
+            ("e01", flat_display),
+        ] {
             let mut active_snap = sample_gallery_snapshot(now);
-            active_snap.sessions.retain(|s| s.phase == SessionPhase::RunningTool);
+            active_snap
+                .sessions
+                .retain(|s| s.phase == SessionPhase::RunningTool);
             active_snap.settings.collapsed_style = Some(style_name.to_string());
 
             let mut input = RenderInput::collapsed(&active_snap, display, now);
@@ -777,7 +783,9 @@ mod tests {
 
             // Waiting session -> None
             let mut waiting_snap = sample_gallery_snapshot(now);
-            waiting_snap.sessions.retain(|s| s.phase == SessionPhase::Waiting);
+            waiting_snap
+                .sessions
+                .retain(|s| s.phase == SessionPhase::Waiting);
             waiting_snap.settings.collapsed_style = Some(style_name.to_string());
             let mut w_input = RenderInput::collapsed(&waiting_snap, display, now);
             w_input.offload_collapsed_active_star = true;
@@ -807,6 +815,9 @@ mod tests {
             next_state_timer: None,
         };
         assert_eq!(FrameScheduler::periodic_interval(&static_sched), None);
-        assert_eq!(FrameScheduler::next_frame_deadline(Instant::now(), &static_sched), None);
+        assert_eq!(
+            FrameScheduler::next_frame_deadline(Instant::now(), &static_sched),
+            None
+        );
     }
 }

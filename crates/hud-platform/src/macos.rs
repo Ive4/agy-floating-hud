@@ -608,8 +608,8 @@ impl MacRuntime {
                 let options = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
                     | NSActivityOptions::LatencyCritical;
                 let reason = NSString::from_str("HUD spring animation");
-                let token = NSProcessInfo::processInfo()
-                    .beginActivityWithOptions_reason(options, &reason);
+                let token =
+                    NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &reason);
                 self.latency_activity = Some(token);
             }
         } else if let Some(token) = self.latency_activity.take() {
@@ -1177,7 +1177,8 @@ fn build_star_breath_animation() -> Retained<CAAnimationGroup> {
     group.setRepeatCount(f32::INFINITY);
     group.setRemovedOnCompletion(false);
     // SAFETY: `kCAMediaTimingFunctionEaseInEaseOut` is a QuartzCore extern constant.
-    let tf = CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseInEaseOut });
+    let tf =
+        CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseInEaseOut });
     group.setTimingFunction(Some(&tf));
     let animations: Retained<NSArray<CAAnimation>> = NSArray::from_slice(&[
         opacity_anim.as_super().as_super(),

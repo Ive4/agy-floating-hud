@@ -108,13 +108,27 @@ pub struct GpuStarOverlay {
 }
 
 /// Renders a standalone upright 4-point starburst sprite into a tight premultiplied RGBA8888 buffer.
-pub fn render_star_sprite_rgba(box_size: f32, star_size: f32, color: Rgba, scale: f32) -> (u32, u32, Vec<u8>) {
+pub fn render_star_sprite_rgba(
+    box_size: f32,
+    star_size: f32,
+    color: Rgba,
+    scale: f32,
+) -> (u32, u32, Vec<u8>) {
     let safe_scale = scale.clamp(1.0, 4.0);
     let dim_px = (box_size * safe_scale).ceil().max(1.0) as u32;
     let mut pixmap =
         Pixmap::new(dim_px, dim_px).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
     let center = box_size * 0.5;
-    crate::shapes::draw_starburst(&mut pixmap, center, center, star_size, 0.0, color, None, safe_scale);
+    crate::shapes::draw_starburst(
+        &mut pixmap,
+        center,
+        center,
+        star_size,
+        0.0,
+        color,
+        None,
+        safe_scale,
+    );
     (dim_px, dim_px, pixmap.take())
 }
 
@@ -489,7 +503,12 @@ fn composite_expanded_cached(
         if interactive {
             for r in &cached_hits.regions {
                 hit_map.push(
-                    RectF::new(r.rect.x + hit_dx, r.rect.y + hit_dy, r.rect.width, r.rect.height),
+                    RectF::new(
+                        r.rect.x + hit_dx,
+                        r.rect.y + hit_dy,
+                        r.rect.width,
+                        r.rect.height,
+                    ),
                     r.target.clone(),
                 );
             }
@@ -508,7 +527,12 @@ fn composite_expanded_cached(
         if interactive {
             for r in rendered_hits.regions {
                 hit_map.push(
-                    RectF::new(r.rect.x + hit_dx, r.rect.y + hit_dy, r.rect.width, r.rect.height),
+                    RectF::new(
+                        r.rect.x + hit_dx,
+                        r.rect.y + hit_dy,
+                        r.rect.width,
+                        r.rect.height,
+                    ),
                     r.target,
                 );
             }
@@ -1165,7 +1189,14 @@ impl HudScene {
                     bcn_canvas.width,
                     bcn_canvas.height,
                 );
-                draw_beacon_with_overlay(&mut pixmap, collapsed_style, local_bcn, &b_ctx, text, scale);
+                draw_beacon_with_overlay(
+                    &mut pixmap,
+                    collapsed_style,
+                    local_bcn,
+                    &b_ctx,
+                    text,
+                    scale,
+                );
                 if !input.is_expanded {
                     hit_map.push(bcn_canvas, HitTarget::TapCollapsed);
                 }

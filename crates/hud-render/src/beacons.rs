@@ -12,13 +12,13 @@ use crate::palette::{
     fill_solid, fill_vector_glass, stroke_linear_gradient, stroke_solid, BeaconVariant, Rgba,
     ThemePalette,
 };
+use crate::scene::GpuStarOverlay;
 use crate::shapes::{
     arc_path, capsule_path, circle_path, draw_beacon_mini_active_glyph, draw_checkmark,
     draw_glass_progress_wash, draw_living_aurora_mesh, draw_orbit_dot, draw_session_status_glyph,
     draw_stage_milestone_capsules, draw_starburst, measure_stage_milestone_capsules,
     notch_meniscus_path, notch_meniscus_rim_path,
 };
-use crate::scene::GpuStarOverlay;
 use crate::text::{FontStyle, TextAlign, TextEngine};
 
 /// Shared rendering inputs for any collapsed beacon.
