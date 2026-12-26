@@ -2,7 +2,7 @@
   "name": "agy-floating-hud",
   "displayName": "AGY Floating HUD",
   "description": "Cross-platform (Windows, macOS, Linux) always-on-top Dynamic Capsule floating HUD for Antigravity Desktop: native Rust overlay with real-time session progress, live tool actions, task.md checklist percentage, multi-session tracking, and completion alerts.",
-  "version": "1.0.0",
+  "version": "2.0.1",
   "author": {
     "name": "biTQ-m",
     "url": "https://github.com/biTQ-m"
