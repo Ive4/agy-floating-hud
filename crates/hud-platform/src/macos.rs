@@ -192,6 +192,7 @@ define_class!(
     unsafe impl NSObjectProtocol for MacAppDelegate {}
 
     unsafe impl NSApplicationDelegate for MacAppDelegate {
+        #[allow(non_snake_case)]
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn applicationDidFinishLaunching(&self, _notification: &NSNotification) {
             let mtm = self.mtm();

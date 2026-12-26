@@ -17,7 +17,7 @@ env:
   MACOSX_DEPLOYMENT_TARGET: '13.0'
 
 jobs:
-  check:
+  check-cloud:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -25,7 +25,6 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-15-intel
           - windows-latest
 
     steps:
@@ -101,3 +100,52 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
+
+  check-macos:
+    name: Build & Test (macOS self-hosted)
+    runs-on: [self-hosted, macOS]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure macOS PATH for launchd runner
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Headless render smoke test (Unix)
+        run: ./target/release/agy-floating-hud --headless-dump
+
+      - name: Sidecar syntax check and unit tests
+        run: |
+          node --check sidecars/floating_hud/platform_utils.mjs
+          node --check sidecars/floating_hud/main.mjs
+          node --test sidecars/floating_hud/test_main.mjs
+
+      - name: Validate Unix installer syntax
+        run: bash -n install.sh
