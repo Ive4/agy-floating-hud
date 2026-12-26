@@ -381,6 +381,8 @@ pub struct FrameScheduleInput {
     pub active_count: usize,
     /// True when active sessions exist, but all active indicators are static (e.g. only elapsed timer ticks).
     pub timer_only_active: bool,
+    /// True when active sessions exist and collapsed indicator animation is offloaded to GPU (0 FPS CPU).
+    pub cpu_static_active: bool,
     pub is_expanded: bool,
     pub style_mode: HudStyleMode,
     pub collapsed_style: HudCollapsedStyle,
@@ -412,6 +414,9 @@ impl FrameScheduler {
             return Some(Self::INTERVAL_60FPS);
         }
         if input.active_count > 0 {
+            if input.cpu_static_active {
+                return None;
+            }
             let uses_aurora_mesh = input.is_expanded
                 && input.style_mode == HudStyleMode::Aurora
                 && !matches!(

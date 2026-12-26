@@ -19,8 +19,8 @@ pub use palette::{
     BeaconVariant, Rgba, ThemePalette,
 };
 pub use scene::{
-    render_headless_gallery, sample_gallery_snapshot, HitMap, HitRegion, HitTarget, HudRenderer,
-    HudScene, RenderFrame, RenderInput,
+    render_headless_gallery, render_star_sprite_rgba, sample_gallery_snapshot, GpuStarOverlay,
+    HitMap, HitRegion, HitTarget, HudRenderer, HudScene, RenderFrame, RenderInput,
 };
 pub use springs::{clamp01, FrameScheduleInput, FrameScheduler, HoverMorphState, Spring1D};
 pub use text::{FontStyle, TextAlign, TextEngine};
@@ -173,6 +173,7 @@ mod tests {
             visible: false,
             active_count: 3,
             timer_only_active: false,
+            cpu_static_active: false,
             is_expanded: true,
             style_mode: HudStyleMode::Aurora,
             collapsed_style: HudCollapsedStyle::E01,
@@ -188,6 +189,7 @@ mod tests {
             visible: true,
             active_count: 0,
             timer_only_active: false,
+            cpu_static_active: false,
             is_expanded: false,
             style_mode: HudStyleMode::Aurora,
             collapsed_style: HudCollapsedStyle::Island,
@@ -211,6 +213,7 @@ mod tests {
             visible: true,
             active_count: 1,
             timer_only_active: false,
+            cpu_static_active: false,
             is_expanded: true,
             style_mode: HudStyleMode::Aurora,
             collapsed_style: HudCollapsedStyle::E01,
@@ -626,6 +629,7 @@ mod tests {
             visible: true,
             active_count: 1,
             timer_only_active: false,
+            cpu_static_active: false,
             is_expanded: true,
             style_mode: HudStyleMode::Aurora,
             collapsed_style: HudCollapsedStyle::E01,
@@ -652,5 +656,157 @@ mod tests {
             FrameScheduler::next_frame_deadline_anchored(t2, t0, &input),
             Some(t2)
         );
+    }
+
+    #[test]
+    fn mid_morph_progressive_frames_reuse_expanded_cache_and_stay_valid() {
+        let mut renderer = HudRenderer::new();
+        let now = Utc::now();
+        let base_snap = sample_gallery_snapshot(now);
+        let notch_display = DisplayMetrics {
+            scale_factor: 2.0,
+            notch: NotchScreenMetrics {
+                has_hardware_notch: true,
+                notch_width: 186.0,
+                notch_height: 34.0,
+                notch_center_x: 720.0,
+                menu_bar_height: 38.0,
+                ..NotchScreenMetrics::default()
+            },
+            ..DisplayMetrics::default()
+        };
+        let flat_display = DisplayMetrics {
+            scale_factor: 2.0,
+            ..DisplayMetrics::default()
+        };
+
+        // 1. E05 hardware-notch progressive morph (20 frames)
+        let mut e05_snap = base_snap.clone();
+        e05_snap.settings.collapsed_style = Some("e05".to_string());
+        e05_snap.settings.style_mode = Some("aurora".to_string());
+        let hits_before_e05 = renderer.morph_cache_hits();
+        for step in 1..=20 {
+            let t = step as f32 / 21.0; // strictly mid-morph (< 0.98)
+            let mut input = RenderInput::collapsed(&e05_snap, notch_display, now);
+            input.width_progress = (t * 1.15).min(0.96);
+            input.height_progress = (0.20 + t * 0.74).min(0.96);
+            input.is_hover_arming = step < 6;
+            input.is_expanded = step >= 6;
+            let frame = renderer.render(&input);
+            assert!(frame.expanded_rendered);
+            assert!(has_non_transparent_pixels(&frame.rgba_pixels));
+            verify_valid_premultiplied_rgba(&frame.rgba_pixels);
+        }
+        let e05_hits = renderer.morph_cache_hits() - hits_before_e05;
+        assert!(
+            e05_hits >= 18,
+            "expected >=18 E05 morph cache hits across 20 frames, got {e05_hits}"
+        );
+
+        // 2. Classic & Aurora progressive morph (20 frames each)
+        for style in ["classic", "aurora"] {
+            let mut snap = base_snap.clone();
+            snap.settings.collapsed_style = Some("e01".to_string());
+            snap.settings.style_mode = Some(style.to_string());
+            let hits_before = renderer.morph_cache_hits();
+            for step in 1..=20 {
+                let t = step as f32 / 21.0;
+                let mut input = RenderInput::collapsed(&snap, flat_display, now);
+                input.width_progress = (t * 1.15).min(0.96);
+                input.height_progress = (0.20 + t * 0.74).min(0.96);
+                input.is_expanded = step >= 6;
+                let frame = renderer.render(&input);
+                assert!(frame.expanded_rendered);
+                assert!(has_non_transparent_pixels(&frame.rgba_pixels));
+                verify_valid_premultiplied_rgba(&frame.rgba_pixels);
+            }
+            let hits = renderer.morph_cache_hits() - hits_before;
+            assert!(
+            hits >= 18,
+            "expected >=18 {style} morph cache hits across 20 frames, got {hits}"
+        );
+        }
+        assert!(renderer.has_morph_cache());
+        renderer.clear_morph_cache();
+        assert!(!renderer.has_morph_cache());
+    }
+
+    #[test]
+    fn gpu_star_offload_emits_overlay_only_for_active_non_waiting_e05_and_e01() {
+        let now = Utc::now();
+        let mut renderer = HudRenderer::new();
+        let notch_display = DisplayMetrics {
+            scale_factor: 2.0,
+            notch: NotchScreenMetrics {
+                has_hardware_notch: true,
+                notch_width: 186.0,
+                notch_height: 34.0,
+                notch_center_x: 720.0,
+                menu_bar_height: 38.0,
+                ..NotchScreenMetrics::default()
+            },
+            ..DisplayMetrics::default()
+        };
+        let flat_display = DisplayMetrics {
+            scale_factor: 2.0,
+            ..DisplayMetrics::default()
+        };
+
+        // Active non-waiting -> Some(GpuStarOverlay) inside active_rect
+        for (style_name, display) in [("e05", notch_display), ("e05", flat_display), ("e01", flat_display)] {
+            let mut active_snap = sample_gallery_snapshot(now);
+            active_snap.sessions.retain(|s| s.phase == SessionPhase::RunningTool);
+            active_snap.settings.collapsed_style = Some(style_name.to_string());
+
+            let mut input = RenderInput::collapsed(&active_snap, display, now);
+            input.offload_collapsed_active_star = true;
+            let frame = renderer.render(&input);
+            let star = frame
+                .gpu_star_overlay
+                .unwrap_or_else(|| panic!("expected gpu_star_overlay for active {style_name}"));
+            assert!(
+                frame.active_rect.contains(star.canvas_cx, star.canvas_cy),
+                "star ({}, {}) outside active_rect {:?}",
+                star.canvas_cx,
+                star.canvas_cy,
+                frame.active_rect
+            );
+            let (sw, sh, pixels) = render_star_sprite_rgba(18.0, star.size, star.color, 2.0);
+            assert!(sw > 0 && sh > 0 && has_non_transparent_pixels(&pixels));
+            verify_valid_premultiplied_rgba(&pixels);
+
+            // Waiting session -> None
+            let mut waiting_snap = sample_gallery_snapshot(now);
+            waiting_snap.sessions.retain(|s| s.phase == SessionPhase::Waiting);
+            waiting_snap.settings.collapsed_style = Some(style_name.to_string());
+            let mut w_input = RenderInput::collapsed(&waiting_snap, display, now);
+            w_input.offload_collapsed_active_star = true;
+            assert_eq!(renderer.render(&w_input).gpu_star_overlay, None);
+
+            // Idle session -> None
+            let mut idle_snap = sample_gallery_snapshot(now);
+            idle_snap.sessions.clear();
+            idle_snap.settings.collapsed_style = Some(style_name.to_string());
+            let mut i_input = RenderInput::collapsed(&idle_snap, display, now);
+            i_input.offload_collapsed_active_star = true;
+            assert_eq!(renderer.render(&i_input).gpu_star_overlay, None);
+        }
+
+        // FrameScheduler returns None when cpu_static_active is true
+        let static_sched = FrameScheduleInput {
+            visible: true,
+            active_count: 2,
+            timer_only_active: false,
+            cpu_static_active: true,
+            is_expanded: false,
+            style_mode: HudStyleMode::Aurora,
+            collapsed_style: HudCollapsedStyle::E05,
+            spring_in_motion: false,
+            has_flash_banner: false,
+            flash_banner_expires_at: None,
+            next_state_timer: None,
+        };
+        assert_eq!(FrameScheduler::periodic_interval(&static_sched), None);
+        assert_eq!(FrameScheduler::next_frame_deadline(Instant::now(), &static_sched), None);
     }
 }

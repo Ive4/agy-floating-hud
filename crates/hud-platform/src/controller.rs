@@ -37,6 +37,9 @@ pub const JUMP_INDICATOR_DURATION: Duration = Duration::from_millis(900);
 /// Short collapse delay after clicking a session while unpinned (`AgyFloatingHud.swift:1481`).
 pub const COLLAPSE_AFTER_JUMP_DELAY: Duration = Duration::from_millis(120);
 
+/// Time to retain the mid-morph expanded pixmap cache after collapsing to idle.
+pub const MORPH_CACHE_IDLE_TTL: Duration = Duration::from_secs(10);
+
 /// Side effects emitted by [`HudController`] methods for the thin OS shell to perform.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ControllerEffects {
@@ -138,6 +141,8 @@ pub struct HudController {
     last_step_at: Instant,
     last_anim_frame_at: Instant,
     last_idle_dim_state: bool,
+    gpu_star_offload: bool,
+    collapsed_since: Option<Instant>,
     dirty: bool,
     should_quit: bool,
     bridge: FastBridgeClient,
@@ -181,6 +186,8 @@ impl HudController {
             last_step_at: now,
             last_anim_frame_at: now,
             last_idle_dim_state: false,
+            gpu_star_offload: false,
+            collapsed_since: if pinned { None } else { Some(now) },
             dirty: true,
             should_quit: false,
             bridge: FastBridgeClient::from_paths(paths),
@@ -241,6 +248,21 @@ impl HudController {
 
     pub fn is_expanded(&self) -> bool {
         self.morph.is_expanded()
+    }
+
+    pub fn is_spring_in_motion(&self) -> bool {
+        self.morph.is_spring_in_motion()
+    }
+
+    pub fn set_gpu_star_offload(&mut self, enabled: bool) {
+        self.gpu_star_offload = enabled;
+        self.dirty = true;
+    }
+
+    pub fn has_pending_interaction_timer(&self) -> bool {
+        self.morph.next_timer_deadline().is_some()
+            || self.jumping_expires_at.is_some()
+            || self.collapse_after_jump_at.is_some()
     }
 
     pub fn is_visible(&self) -> bool {
@@ -829,6 +851,15 @@ impl HudController {
             self.dirty = true;
         }
 
+        if self.morph.is_fully_collapsed() {
+            let since = *self.collapsed_since.get_or_insert(now);
+            if self.renderer.has_morph_cache() && now >= since + MORPH_CACHE_IDLE_TTL {
+                self.renderer.clear_morph_cache();
+            }
+        } else {
+            self.collapsed_since = None;
+        }
+
         let idle_dim = is_all_idle_for_long(
             &self.snapshot.settings,
             self.snapshot.primary_session(),
@@ -874,12 +905,18 @@ impl HudController {
         let style_mode = self.snapshot.settings.resolved_style_mode();
         let is_expanded = self.morph.is_expanded();
         let active_count = self.snapshot.active_count();
+        let waiting_count = self.snapshot.waiting_count();
 
+        let cpu_static_active = !is_expanded
+            && !self.morph.is_spring_in_motion()
+            && collapsed_style == HudCollapsedStyle::E05
+            && (waiting_count > 0 || self.gpu_star_offload);
         let timer_only_active = !is_expanded
-            && matches!(
+            && (matches!(
                 collapsed_style,
                 HudCollapsedStyle::E06 | HudCollapsedStyle::Capsule
-            );
+            ) || (collapsed_style == HudCollapsedStyle::E01
+                && (waiting_count > 0 || self.gpu_star_offload)));
 
         let mut next_state_timer = [
             self.morph.next_timer_deadline(),
@@ -889,6 +926,14 @@ impl HudController {
         .into_iter()
         .flatten()
         .min();
+
+        if self.morph.is_fully_collapsed() && self.renderer.has_morph_cache() {
+            let evict_at = self.collapsed_since.unwrap_or(now) + MORPH_CACHE_IDLE_TTL;
+            next_state_timer = Some(match next_state_timer {
+                Some(cur) => cur.min(evict_at),
+                None => evict_at,
+            });
+        }
 
         // Schedule a single one-shot wake if auto-dim will kick in after 180s of idle
         if self.snapshot.settings.visible
@@ -916,6 +961,7 @@ impl HudController {
             visible: self.snapshot.settings.visible,
             active_count,
             timer_only_active,
+            cpu_static_active,
             is_expanded,
             style_mode,
             collapsed_style,
@@ -953,6 +999,12 @@ impl HudController {
         );
         self.last_idle_dim_state = idle_dim;
 
+        if self.morph.is_fully_collapsed() {
+            self.collapsed_since.get_or_insert(now);
+        } else {
+            self.collapsed_since = None;
+        }
+
         let input = RenderInput {
             snapshot: &self.snapshot,
             display: self.active_display(),
@@ -968,6 +1020,7 @@ impl HudController {
             jumping_session_id: self.jumping_session_id.as_deref(),
             hovered_target: self.hovered_target.as_ref(),
             is_all_idle_for_long: idle_dim,
+            offload_collapsed_active_star: self.gpu_star_offload,
         };
 
         let frame = self.renderer.render(&input);
@@ -1291,5 +1344,50 @@ mod tests {
         // Calling tick after 15fps interval (~70ms) MUST trigger repaint
         let due_fx = ctrl.tick(t + Duration::from_millis(70), utc_now);
         assert!(due_fx.needs_present);
+    }
+
+    #[test]
+    fn gpu_star_offload_parks_e05_at_zero_fps_and_evicts_morph_cache_after_ttl() {
+        let tmp = TempDir::new().unwrap();
+        let (mut ctrl, t0, utc_now) = make_test_controller(&tmp);
+        ctrl.set_gpu_star_offload(true);
+
+        // Configure collapsed E05 with active non-waiting session
+        let mut snap = ctrl.snapshot().clone();
+        snap.settings.pinned_expanded = false;
+        snap.settings.collapsed_style = Some("e05".to_string());
+        snap.sessions
+            .retain(|s| s.phase == SessionPhase::RunningTool);
+        ctrl.apply_engine_snapshot(snap, t0);
+
+        // Drive mid-morph so morph cache is populated
+        let mut t = t0;
+        for _ in 0..4 {
+            t += Duration::from_millis(16);
+            ctrl.tick(t, utc_now);
+            ctrl.render_if_needed(t, utc_now);
+        }
+        assert!(ctrl.renderer.has_morph_cache());
+
+        // Settle collapse fully
+        for _ in 0..180 {
+            t += Duration::from_millis(16);
+            ctrl.tick(t, utc_now);
+        }
+        ctrl.render_if_needed(t, utc_now);
+        assert!(ctrl.morph.is_fully_collapsed());
+        assert!(ctrl.last_frame().unwrap().gpu_star_overlay.is_some());
+
+        // Before TTL expires: only the single cache-eviction deadline is scheduled
+        let evict_deadline = ctrl
+            .next_frame_deadline(t, utc_now)
+            .expect("expected single morph cache TTL wake");
+        assert!(evict_deadline > t + Duration::from_secs(5));
+
+        // After 10s TTL: cache is cleared and scheduler parks at 0 fps (None)
+        let after_ttl = t + MORPH_CACHE_IDLE_TTL + Duration::from_millis(50);
+        ctrl.tick(after_ttl, utc_now);
+        assert!(!ctrl.renderer.has_morph_cache());
+        assert_eq!(ctrl.next_frame_deadline(after_ttl, utc_now), None);
     }
 }

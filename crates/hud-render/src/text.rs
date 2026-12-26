@@ -14,7 +14,7 @@ use tiny_skia::Pixmap;
 
 use crate::palette::Rgba;
 
-const MAX_TEXT_CACHE_ENTRIES: usize = 512;
+const MAX_TEXT_CACHE_ENTRIES: usize = 2048;
 
 /// Typography style presets mirroring `AgyFloatingHud.swift` `.font(.system(...))`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,7 +102,6 @@ impl Default for TextEngine {
 impl TextEngine {
     /// Initializes system font discovery once, selecting preferred UI/CJK and monospace families.
     pub fn new() -> Self {
-        let font_system = FontSystem::new();
         let ui_candidates: &[&str] = if cfg!(target_os = "macos") {
             &[
                 "PingFang SC",
@@ -135,8 +134,13 @@ impl TextEngine {
             ]
         };
 
-        let ui_family = find_installed_family(&font_system, ui_candidates);
-        let mono_family = find_installed_family(&font_system, mono_candidates);
+        #[cfg(target_os = "macos")]
+        let font_system = build_macos_minimal_font_system(ui_candidates, mono_candidates);
+        #[cfg(not(target_os = "macos"))]
+        let font_system = FontSystem::new();
+
+        let ui_family = find_installed_family_in_db(font_system.db(), ui_candidates);
+        let mono_family = find_installed_family_in_db(font_system.db(), mono_candidates);
 
         Self {
             font_system,
@@ -531,8 +535,81 @@ fn blend_premul_pixel_u8(data: &mut [u8], pixel_index: usize, sr: u8, sg: u8, sb
     data[base + 3] = (sa32 + (dst_a * inv_sa + 127) / 255).min(255) as u8;
 }
 
-fn find_installed_family(font_system: &FontSystem, candidates: &[&str]) -> Option<String> {
-    let db = font_system.db();
+#[cfg(target_os = "macos")]
+fn find_macos_pingfang_path() -> Option<std::path::PathBuf> {
+    let direct = std::path::Path::new("/System/Library/Fonts/PingFang.ttc");
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let assets_root = std::path::Path::new("/System/Library/AssetsV2");
+    let entries = std::fs::read_dir(assets_root).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("com_apple_MobileAsset_Font") {
+            continue;
+        }
+        let Ok(sub_entries) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for sub in sub_entries.flatten() {
+            let candidate = sub.path().join("AssetData").join("PingFang.ttc");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_minimal_font_system(ui_candidates: &[&str], mono_candidates: &[&str]) -> FontSystem {
+    let mut db = cosmic_text::fontdb::Database::new();
+
+    if let Some(pingfang) = find_macos_pingfang_path() {
+        let _ = db.load_font_file(pingfang);
+    }
+
+    const FIXED_PATHS: &[&str] = &[
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/System/Library/Fonts/CJKSymbolsFallback.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ];
+    for p in FIXED_PATHS {
+        let path = std::path::Path::new(p);
+        if path.is_file() {
+            let _ = db.load_font_file(path);
+        }
+    }
+
+    let mut ui_found = find_installed_family_in_db(&db, ui_candidates);
+    let mut mono_found = find_installed_family_in_db(&db, mono_candidates);
+    if db.is_empty() || ui_found.is_none() {
+        db.load_system_fonts();
+        ui_found = find_installed_family_in_db(&db, ui_candidates);
+        mono_found = find_installed_family_in_db(&db, mono_candidates);
+    }
+
+    if let Some(ref ui) = ui_found {
+        db.set_sans_serif_family(ui.clone());
+    }
+    if let Some(ref mono) = mono_found {
+        db.set_monospace_family(mono.clone());
+    }
+
+    FontSystem::new_with_locale_and_db("zh-Hans".to_string(), db)
+}
+
+fn find_installed_family_in_db(
+    db: &cosmic_text::fontdb::Database,
+    candidates: &[&str],
+) -> Option<String> {
     for &wanted in candidates {
         for face in db.faces() {
             if face

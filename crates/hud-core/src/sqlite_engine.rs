@@ -14,7 +14,7 @@ use crate::model::{
     AlertSound, EngineAlert, FlashBanner, HudEngineSnapshot, HudSettings, SessionPhase,
     SessionSnapshot,
 };
-use crate::paths::{atomic_write_bytes, HudPaths};
+use crate::paths::{atomic_write_bytes, FileSignature, HudPaths};
 use crate::proto;
 use crate::settings::datetime_to_epoch_secs;
 
@@ -238,6 +238,11 @@ pub struct HudEngine {
     cached_conv_files: Vec<(String, PathBuf)>,
     last_dir_scan: Option<Instant>,
     dir_scan_dirty: bool,
+    hud_state_sig: Option<FileSignature>,
+    hud_state_cache: HashMap<String, Value>,
+    sibling_status_sig: Option<FileSignature>,
+    sibling_status_cache: HashMap<String, Value>,
+    annotation_title_cache: HashMap<String, (Option<FileSignature>, String)>,
     checklist_cache: ChecklistCache,
     previous_phases: HashMap<String, SessionPhase>,
     has_seeded_initial_phases: bool,
@@ -256,6 +261,11 @@ impl HudEngine {
             cached_conv_files: Vec::new(),
             last_dir_scan: None,
             dir_scan_dirty: true,
+            hud_state_sig: None,
+            hud_state_cache: HashMap::new(),
+            sibling_status_sig: None,
+            sibling_status_cache: HashMap::new(),
+            annotation_title_cache: HashMap::new(),
             checklist_cache: ChecklistCache::new(),
             previous_phases: HashMap::new(),
             has_seeded_initial_phases: false,
@@ -281,12 +291,20 @@ impl HudEngine {
     /// Performs a deterministic refresh at a specified timestamp `now` (ideal for tests).
     pub fn refresh_at(&mut self, settings: &HudSettings, now: DateTime<Utc>) -> HudEngineSnapshot {
         self.refresh_conversation_summaries();
-        let hook_map = read_session_map(&self.paths.hud_state_file);
-        let sibling_map = read_session_map(&self.paths.sibling_status_file);
+        refresh_cached_session_map(
+            &self.paths.hud_state_file,
+            &mut self.hud_state_sig,
+            &mut self.hud_state_cache,
+        );
+        refresh_cached_session_map(
+            &self.paths.sibling_status_file,
+            &mut self.sibling_status_sig,
+            &mut self.sibling_status_cache,
+        );
 
         let mut prioritized_ids: HashSet<String> = HashSet::new();
-        prioritized_ids.extend(hook_map.keys().cloned());
-        prioritized_ids.extend(sibling_map.keys().cloned());
+        prioritized_ids.extend(self.hud_state_cache.keys().cloned());
+        prioritized_ids.extend(self.sibling_status_cache.keys().cloned());
         for cid in self.summaries_ordered_ids.iter().take(25) {
             prioritized_ids.insert(cid.clone());
         }
@@ -318,9 +336,10 @@ impl HudEngine {
                 continue;
             }
 
-            let raw_sub_hook = hook_map
+            let raw_sub_hook = self
+                .hud_state_cache
                 .get(&rec.conv_id)
-                .or_else(|| sibling_map.get(&rec.conv_id));
+                .or_else(|| self.sibling_status_cache.get(&rec.conv_id));
             let effective_sub_hook = raw_sub_hook.filter(|h| {
                 if rec.ignored_server_restart_tail {
                     if let Some(h_idx) = h.get("stepIdx").and_then(Value::as_i64) {
@@ -369,8 +388,8 @@ impl HudEngine {
             }
 
             let conv_id = &rec.conv_id;
-            let hook_entry = hook_map.get(conv_id);
-            let sibling_entry = sibling_map.get(conv_id);
+            let hook_entry = self.hud_state_cache.get(conv_id);
+            let sibling_entry = self.sibling_status_cache.get(conv_id);
             let raw_hook = hook_entry.or(sibling_entry);
             let step_latest_date = rec
                 .tail_completed_at
@@ -407,7 +426,11 @@ impl HudEngine {
 
             let (phase, detail) = evaluate_phase(rec, sum_entry, effective_hook, children, now);
 
-            let ann_title = read_annotation_title(&self.paths.annotations_dir, conv_id);
+            let ann_title = cached_annotation_title(
+                &self.paths.annotations_dir,
+                conv_id,
+                &mut self.annotation_title_cache,
+            );
             let conv_title = first_non_empty(&[
                 sum_entry.map(|s| s.title.as_str()).unwrap_or(""),
                 ann_title.as_str(),
@@ -776,13 +799,13 @@ impl HudEngine {
             self.cached_conv_files.extend(extra_paths);
         }
 
-        let mut list: Vec<(String, PathBuf, DbCacheKey, f64)> = Vec::new();
+        let mut list: Vec<(String, PathBuf, DbStatMeta, f64)> = Vec::new();
 
         for (cid, path) in &self.cached_conv_files {
-            if let Some(key) = DbCacheKey::compute(path) {
-                let mt = key.effective_mtime_secs();
+            if let Some(meta) = stat_db_metadata(path) {
+                let mt = meta.effective_mtime_secs();
                 if mt > 0.0 {
-                    list.push((cid.clone(), path.clone(), key, mt));
+                    list.push((cid.clone(), path.clone(), meta, mt));
                 }
             }
         }
@@ -793,18 +816,43 @@ impl HudEngine {
         let mut selected: Vec<(String, PathBuf, DbCacheKey)> = Vec::new();
         let mut selected_ids: HashSet<String> = HashSet::new();
 
-        for (cid, path, key, _) in list.iter().take(limit) {
-            selected_ids.insert(cid.clone());
-            selected.push((cid.clone(), path.clone(), key.clone()));
+        for (cid, path, meta, _) in list.iter().take(limit) {
+            if let Some(key) = self.resolve_db_cache_key(cid, path, meta) {
+                selected_ids.insert(cid.clone());
+                selected.push((cid.clone(), path.clone(), key));
+            }
         }
 
-        for (cid, path, key, _) in list.iter().skip(limit) {
+        for (cid, path, meta, _) in list.iter().skip(limit) {
             if must_include.contains(cid) && selected_ids.insert(cid.clone()) {
-                selected.push((cid.clone(), path.clone(), key.clone()));
+                if let Some(key) = self.resolve_db_cache_key(cid, path, meta) {
+                    selected.push((cid.clone(), path.clone(), key));
+                }
             }
         }
 
         selected
+    }
+
+    fn resolve_db_cache_key(
+        &self,
+        cid: &str,
+        path: &Path,
+        meta: &DbStatMeta,
+    ) -> Option<DbCacheKey> {
+        #[cfg(not(windows))]
+        if let Some(cached) = self.db_cache.get(cid) {
+            if cached.immediate_active_phase.is_none()
+                && cached.cache_key.db_mtime == meta.db_mtime
+                && cached.cache_key.db_size == meta.db_size
+                && cached.cache_key.wal_mtime == meta.wal_mtime
+                && cached.cache_key.wal_size == meta.wal_size
+            {
+                return Some(cached.cache_key.clone());
+            }
+        }
+        let _ = (cid, meta);
+        DbCacheKey::compute(path)
     }
 
     fn inspect_conversation_db(
@@ -1709,6 +1757,78 @@ pub fn parse_pbtxt_title(text: &str) -> String {
         search_offset = key_start + "title:".len();
     }
     String::new()
+}
+
+struct DbStatMeta {
+    db_mtime: Option<SystemTime>,
+    db_size: u64,
+    wal_mtime: Option<SystemTime>,
+    wal_size: u64,
+}
+
+impl DbStatMeta {
+    fn effective_mtime_secs(&self) -> f64 {
+        let db_secs = self.db_mtime.map(system_time_to_secs).unwrap_or(0.0);
+        let wal_secs = self.wal_mtime.map(system_time_to_secs).unwrap_or(0.0);
+        db_secs.max(wal_secs)
+    }
+}
+
+fn stat_db_metadata(db_path: &Path) -> Option<DbStatMeta> {
+    let db_meta = fs::metadata(db_path).ok()?;
+    let db_mtime = db_meta.modified().ok();
+    let db_size = db_meta.len();
+    let wal_path = wal_path_for(db_path);
+    let (wal_mtime, wal_size) = match fs::metadata(&wal_path) {
+        Ok(m) => (m.modified().ok(), m.len()),
+        Err(_) => (None, 0),
+    };
+    Some(DbStatMeta {
+        db_mtime,
+        db_size,
+        wal_mtime,
+        wal_size,
+    })
+}
+
+fn cached_annotation_title(
+    annotations_dir: &Path,
+    conv_id: &str,
+    cache: &mut HashMap<String, (Option<FileSignature>, String)>,
+) -> String {
+    let ann_path = annotations_dir.join(format!("{conv_id}.pbtxt"));
+    let sig = FileSignature::from_path(&ann_path);
+    if let Some((cached_sig, cached_title)) = cache.get(conv_id) {
+        if *cached_sig == sig {
+            return cached_title.clone();
+        }
+    }
+    let title = if sig.is_some() {
+        fs::read_to_string(&ann_path)
+            .map(|text| parse_pbtxt_title(&text))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    cache.insert(conv_id.to_string(), (sig, title.clone()));
+    title
+}
+
+fn refresh_cached_session_map(
+    path: &Path,
+    sig_slot: &mut Option<FileSignature>,
+    map_slot: &mut HashMap<String, Value>,
+) {
+    let sig = FileSignature::from_path(path);
+    if *sig_slot == sig {
+        return;
+    }
+    *sig_slot = sig;
+    if sig.is_none() {
+        map_slot.clear();
+        return;
+    }
+    *map_slot = read_session_map(path);
 }
 
 fn read_session_map(path: &Path) -> HashMap<String, Value> {

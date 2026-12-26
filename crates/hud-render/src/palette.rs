@@ -426,12 +426,12 @@ pub fn draw_soft_shadow<F>(
     if color.a <= 0.002 || blur_radius <= 0.01 {
         return;
     }
-    let steps = 5usize;
+    let steps = 3usize;
     let base_alpha = color.a;
     for i in (0..steps).rev() {
         let t = (i as f32 + 1.0) / steps as f32;
         let expand = blur_radius * t * 0.80;
-        let falloff = (1.0 - t).powf(1.65);
+        let falloff = (1.0 - t).powf(1.5);
         let step_alpha = base_alpha * (0.04 + 0.24 * falloff) * (5.0 / steps as f32);
         if step_alpha <= 0.001 {
             continue;

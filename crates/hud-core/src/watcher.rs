@@ -15,7 +15,7 @@ use crate::settings::{
 };
 use crate::sqlite_engine::HudEngine;
 
-pub const EVENT_DEBOUNCE: Duration = Duration::from_millis(80);
+pub const EVENT_DEBOUNCE: Duration = Duration::from_millis(250);
 pub const ACTIVE_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 pub const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn adaptive_fallback_intervals_and_debounce_constants() {
-        assert_eq!(EVENT_DEBOUNCE, Duration::from_millis(80));
+        assert_eq!(EVENT_DEBOUNCE, Duration::from_millis(250));
         assert_eq!(adaptive_fallback_interval(0), Duration::from_secs(5));
         assert_eq!(adaptive_fallback_interval(1), Duration::from_secs(1));
         assert_eq!(adaptive_fallback_interval(3), Duration::from_secs(1));

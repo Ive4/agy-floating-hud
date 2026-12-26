@@ -11,9 +11,12 @@ use hud_core::{
     HudEngineSnapshot, HudHoverMorph, HudSettings, HudStyleMode, HudTheme, NotchScreenMetrics,
     RectF, SessionPhase, SessionSnapshot, TaskChecklistStats,
 };
-use tiny_skia::{LineCap, Pixmap};
+use tiny_skia::{
+    BlendMode, FillRule, FilterQuality, LineCap, Mask, Path as SkiaPath, Pixmap, PixmapPaint,
+    Transform,
+};
 
-use crate::beacons::{draw_beacon, measure_beacon, BeaconRenderContext};
+use crate::beacons::{draw_beacon_with_overlay, measure_beacon, BeaconRenderContext};
 use crate::expanded::{draw_expanded, measure_expanded, ExpandedRenderContext, NOTCH_BODY_WIDTH};
 use crate::palette::{
     build_rounded_rect_path, draw_soft_shadow, fill_solid, fill_vector_glass, flash_banner_color,
@@ -95,6 +98,26 @@ impl HitMap {
     }
 }
 
+/// Descriptor for a collapsed active starburst animated purely on the GPU (e.g. macOS `CALayer`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuStarOverlay {
+    pub canvas_cx: f32,
+    pub canvas_cy: f32,
+    pub size: f32,
+    pub color: Rgba,
+}
+
+/// Renders a standalone upright 4-point starburst sprite into a tight premultiplied RGBA8888 buffer.
+pub fn render_star_sprite_rgba(box_size: f32, star_size: f32, color: Rgba, scale: f32) -> (u32, u32, Vec<u8>) {
+    let safe_scale = scale.clamp(1.0, 4.0);
+    let dim_px = (box_size * safe_scale).ceil().max(1.0) as u32;
+    let mut pixmap =
+        Pixmap::new(dim_px, dim_px).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
+    let center = box_size * 0.5;
+    crate::shapes::draw_starburst(&mut pixmap, center, center, star_size, 0.0, color, None, safe_scale);
+    (dim_px, dim_px, pixmap.take())
+}
+
 /// Tightly bounded rendered HUD frame ready for native OS presentation.
 #[derive(Debug, Clone)]
 pub struct RenderFrame {
@@ -111,6 +134,8 @@ pub struct RenderFrame {
     pub hit_map: HitMap,
     /// Telemetry flag: guaranteed `false` when collapsed (`width_progress == 0 && height_progress == 0`).
     pub expanded_rendered: bool,
+    /// Optional GPU-offloaded active starburst overlay positioned in virtual `500x600` canvas coordinates.
+    pub gpu_star_overlay: Option<GpuStarOverlay>,
 }
 
 impl RenderFrame {
@@ -193,6 +218,7 @@ pub struct RenderInput<'a> {
     pub jumping_session_id: Option<&'a str>,
     pub hovered_target: Option<&'a HitTarget>,
     pub is_all_idle_for_long: bool,
+    pub offload_collapsed_active_star: bool,
 }
 
 impl<'a> RenderInput<'a> {
@@ -217,6 +243,7 @@ impl<'a> RenderInput<'a> {
             jumping_session_id: None,
             hovered_target: None,
             is_all_idle_for_long: false,
+            offload_collapsed_active_star: false,
         }
     }
 
@@ -241,6 +268,250 @@ impl<'a> RenderInput<'a> {
             jumping_session_id: None,
             hovered_target: None,
             is_all_idle_for_long: false,
+            offload_collapsed_active_star: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct MorphExpandedKey {
+    collapsed_style: HudCollapsedStyle,
+    style_mode: HudStyleMode,
+    effective_theme: HudTheme,
+    scale_bits: u32,
+    norm_op_bits: u32,
+    blur_alpha_bits: u32,
+    tint_alpha_bits: u32,
+    needs_attention: bool,
+    draw_backdrop: bool,
+    has_hardware_notch: bool,
+    notch_width_bits: u32,
+    notch_height_bits: u32,
+    exp_w_bits: u32,
+    exp_h_bits: u32,
+    pinned_expanded: bool,
+    max_sessions_shown: usize,
+    flash_banner: Option<FlashBanner>,
+    jumping_session_id: Option<String>,
+    hovered_target: Option<HitTarget>,
+    pulse_tick: bool,
+    anim_bucket: u64,
+    time_sec: i64,
+    sessions: Vec<SessionSnapshot>,
+}
+
+struct MorphExpandedEntry {
+    key: MorphExpandedKey,
+    pixmap: Pixmap,
+    hit_map: HitMap,
+}
+
+#[derive(Default)]
+struct MorphExpandedCache {
+    entry: Option<MorphExpandedEntry>,
+    hits: u64,
+}
+
+impl MorphExpandedCache {
+    fn make_key(
+        ctx: &ExpandedRenderContext<'_>,
+        exp_dims: crate::expanded::ExpandedDimensions,
+        scale: f32,
+        draw_backdrop: bool,
+    ) -> MorphExpandedKey {
+        let anim_bucket = if ctx.active_count > 0 {
+            (ctx.anim_time_secs * 15.0).floor() as u64
+        } else {
+            0
+        };
+        MorphExpandedKey {
+            collapsed_style: ctx.collapsed_style,
+            style_mode: ctx.style_mode,
+            effective_theme: ctx.effective_theme,
+            scale_bits: scale.to_bits(),
+            norm_op_bits: ctx.norm_op.to_bits(),
+            blur_alpha_bits: ctx.blur_alpha.to_bits(),
+            tint_alpha_bits: ctx.tint_alpha.to_bits(),
+            needs_attention: ctx.needs_attention,
+            draw_backdrop,
+            has_hardware_notch: ctx.notch.has_hardware_notch,
+            notch_width_bits: ctx.notch.notch_width.to_bits(),
+            notch_height_bits: ctx.notch.notch_height.to_bits(),
+            exp_w_bits: exp_dims.width.to_bits(),
+            exp_h_bits: exp_dims.height.to_bits(),
+            pinned_expanded: ctx.settings.pinned_expanded,
+            max_sessions_shown: ctx.settings.max_sessions_shown,
+            flash_banner: ctx.flash_banner.cloned(),
+            jumping_session_id: ctx.jumping_session_id.map(str::to_owned),
+            hovered_target: ctx.hovered_target.cloned(),
+            pulse_tick: ctx.pulse_tick,
+            anim_bucket,
+            time_sec: ctx.now.timestamp(),
+            sessions: ctx.sessions.to_vec(),
+        }
+    }
+
+    fn get_or_render(
+        &mut self,
+        text: &mut TextEngine,
+        ctx_base: &ExpandedRenderContext<'_>,
+        exp_dims: crate::expanded::ExpandedDimensions,
+        scale: f32,
+        draw_backdrop: bool,
+        pad: (f32, f32, f32, f32),
+    ) -> (&Pixmap, &HitMap) {
+        let key = Self::make_key(ctx_base, exp_dims, scale, draw_backdrop);
+        let is_hit = self.entry.as_ref().is_some_and(|e| e.key == key);
+        if is_hit {
+            self.hits += 1;
+        } else {
+            let (pixmap, hit_map) =
+                render_expanded_to_pixmap(text, ctx_base, exp_dims, scale, draw_backdrop, pad);
+            self.entry = Some(MorphExpandedEntry {
+                key,
+                pixmap,
+                hit_map,
+            });
+        }
+        let entry = self.entry.as_ref().expect("morph cache populated");
+        (&entry.pixmap, &entry.hit_map)
+    }
+}
+
+fn render_expanded_to_pixmap(
+    text: &mut TextEngine,
+    ctx_base: &ExpandedRenderContext<'_>,
+    exp_dims: crate::expanded::ExpandedDimensions,
+    scale: f32,
+    draw_backdrop: bool,
+    pad: (f32, f32, f32, f32),
+) -> (Pixmap, HitMap) {
+    let (pad_l, pad_t, pad_r, pad_b) = pad;
+    let total_w = exp_dims.width + pad_l + pad_r;
+    let total_h = exp_dims.height + pad_t + pad_b;
+    let width_px = (total_w * scale).ceil().max(1.0) as u32;
+    let height_px = (total_h * scale).ceil().max(1.0) as u32;
+    let mut pixmap =
+        Pixmap::new(width_px, height_px).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
+    let mut hit_map = HitMap::new();
+    let e_ctx = ExpandedRenderContext {
+        sessions: ctx_base.sessions,
+        settings: ctx_base.settings,
+        active_count: ctx_base.active_count,
+        waiting_count: ctx_base.waiting_count,
+        clearable_count: ctx_base.clearable_count,
+        collapsed_style: ctx_base.collapsed_style,
+        style_mode: ctx_base.style_mode,
+        effective_theme: ctx_base.effective_theme,
+        norm_op: ctx_base.norm_op,
+        blur_alpha: ctx_base.blur_alpha,
+        tint_alpha: ctx_base.tint_alpha,
+        needs_attention: ctx_base.needs_attention,
+        attention_color: ctx_base.attention_color,
+        flash_banner: ctx_base.flash_banner,
+        jumping_session_id: ctx_base.jumping_session_id,
+        hovered_target: ctx_base.hovered_target,
+        now: ctx_base.now,
+        anim_time_secs: ctx_base.anim_time_secs,
+        pulse_tick: ctx_base.pulse_tick,
+        notch: ctx_base.notch,
+        alpha_mul: 1.0,
+        content_alpha: 1.0,
+        interactive: true,
+        draw_backdrop,
+    };
+    let local_rect = RectF::new(pad_l, pad_t, exp_dims.width, exp_dims.height);
+    draw_expanded(
+        &mut pixmap,
+        local_rect,
+        (-pad_l, -pad_t),
+        &e_ctx,
+        text,
+        &mut hit_map,
+        scale,
+    );
+    (pixmap, hit_map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_expanded_cached(
+    dst: &mut Pixmap,
+    text: &mut TextEngine,
+    morph_cache: Option<&mut MorphExpandedCache>,
+    ctx_base: &ExpandedRenderContext<'_>,
+    exp_dims: crate::expanded::ExpandedDimensions,
+    content_x: f32,
+    content_y: f32,
+    logical_bounds_origin: (f32, f32),
+    clip_path: Option<&SkiaPath>,
+    opacity: f32,
+    draw_backdrop: bool,
+    pad: (f32, f32, f32, f32),
+    interactive: bool,
+    hit_map: &mut HitMap,
+    scale: f32,
+) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.002 {
+        return;
+    }
+    let mask = clip_path.and_then(|path| {
+        let mut m = Mask::new(dst.width(), dst.height())?;
+        m.fill_path(
+            path,
+            FillRule::Winding,
+            true,
+            Transform::from_scale(scale, scale),
+        );
+        Some(m)
+    });
+    let paint = PixmapPaint {
+        opacity,
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Nearest,
+    };
+    let tx = ((content_x - pad.0) * scale).round() as i32;
+    let ty = ((content_y - pad.1) * scale).round() as i32;
+    let hit_dx = logical_bounds_origin.0 + content_x;
+    let hit_dy = logical_bounds_origin.1 + content_y;
+
+    if let Some(cache) = morph_cache {
+        let (cached_pm, cached_hits) =
+            cache.get_or_render(text, ctx_base, exp_dims, scale, draw_backdrop, pad);
+        dst.draw_pixmap(
+            tx,
+            ty,
+            cached_pm.as_ref(),
+            &paint,
+            Transform::identity(),
+            mask.as_ref(),
+        );
+        if interactive {
+            for r in &cached_hits.regions {
+                hit_map.push(
+                    RectF::new(r.rect.x + hit_dx, r.rect.y + hit_dy, r.rect.width, r.rect.height),
+                    r.target.clone(),
+                );
+            }
+        }
+    } else {
+        let (rendered_pm, rendered_hits) =
+            render_expanded_to_pixmap(text, ctx_base, exp_dims, scale, draw_backdrop, pad);
+        dst.draw_pixmap(
+            tx,
+            ty,
+            rendered_pm.as_ref(),
+            &paint,
+            Transform::identity(),
+            mask.as_ref(),
+        );
+        if interactive {
+            for r in rendered_hits.regions {
+                hit_map.push(
+                    RectF::new(r.rect.x + hit_dx, r.rect.y + hit_dy, r.rect.width, r.rect.height),
+                    r.target,
+                );
+            }
         }
     }
 }
@@ -248,6 +519,7 @@ impl<'a> RenderInput<'a> {
 /// Stateful HUD vector renderer holding the single initialized `TextEngine`.
 pub struct HudRenderer {
     text: TextEngine,
+    morph_cache: MorphExpandedCache,
 }
 
 impl Default for HudRenderer {
@@ -260,6 +532,7 @@ impl HudRenderer {
     pub fn new() -> Self {
         Self {
             text: TextEngine::new(),
+            morph_cache: MorphExpandedCache::default(),
         }
     }
 
@@ -267,8 +540,23 @@ impl HudRenderer {
         &mut self.text
     }
 
+    /// Returns the total number of mid-morph expanded cache hits recorded by this renderer.
+    pub fn morph_cache_hits(&self) -> u64 {
+        self.morph_cache.hits
+    }
+
+    /// Returns whether a cached mid-morph expanded pixmap is currently retained in memory.
+    pub fn has_morph_cache(&self) -> bool {
+        self.morph_cache.entry.is_some()
+    }
+
+    /// Drops the cached mid-morph expanded pixmap to reclaim memory while idle.
+    pub fn clear_morph_cache(&mut self) {
+        self.morph_cache.entry = None;
+    }
+
     pub fn render(&mut self, input: &RenderInput<'_>) -> RenderFrame {
-        HudScene::render(&mut self.text, input)
+        HudScene::render_inner(&mut self.text, Some(&mut self.morph_cache), input)
     }
 }
 
@@ -280,6 +568,14 @@ impl HudScene {
     /// When `width_progress <= 0.001 && height_progress <= 0.001` (collapsed), expanded layout and
     /// painting are **completely skipped**.
     pub fn render(text: &mut TextEngine, input: &RenderInput<'_>) -> RenderFrame {
+        Self::render_inner(text, None, input)
+    }
+
+    fn render_inner(
+        text: &mut TextEngine,
+        morph_cache: Option<&mut MorphExpandedCache>,
+        input: &RenderInput<'_>,
+    ) -> RenderFrame {
         let settings = &input.snapshot.settings;
         let has_notch = input.display.has_hardware_notch();
         let scale = input.display.scale_factor.clamp(1.0, 4.0);
@@ -324,6 +620,16 @@ impl HudScene {
         let w_p = input.width_progress.max(0.0);
         let h_p = input.height_progress.max(0.0);
 
+        let is_collapsed_fast = w_p <= 0.001 && h_p <= 0.001;
+        let offload_star = is_collapsed_fast
+            && input.offload_collapsed_active_star
+            && active_count > 0
+            && waiting_count == 0
+            && matches!(
+                collapsed_style,
+                HudCollapsedStyle::E05 | HudCollapsedStyle::E01
+            );
+
         let beacon_ctx = BeaconRenderContext {
             primary_session,
             active_count,
@@ -343,12 +649,14 @@ impl HudScene {
             is_hover_arming: input.is_hover_arming,
             notch: input.display.notch,
             alpha_mul: panel_alpha,
+            draw_backdrop: true,
+            skip_active_star: offload_star,
         };
 
         let (bw, bh) = measure_beacon(collapsed_style, &beacon_ctx, text);
 
         // FAST PATH: Completely skip expanded layout & paint when collapsed!
-        if w_p <= 0.001 && h_p <= 0.001 {
+        if is_collapsed_fast {
             let active_rect = anchor_rect_in_canvas(bw, bh, collapsed_style, is_bottom, h_zone);
             let pad_top = if collapsed_style == HudCollapsedStyle::E05 {
                 0.0
@@ -363,14 +671,19 @@ impl HudScene {
                 active_rect.width,
                 active_rect.height,
             );
-            draw_beacon(
+            let gpu_star_overlay = draw_beacon_with_overlay(
                 &mut pixmap,
                 collapsed_style,
                 local_rect,
                 &beacon_ctx,
                 text,
                 scale,
-            );
+            )
+            .map(|mut star| {
+                star.canvas_cx += logical_bounds.x;
+                star.canvas_cy += logical_bounds.y;
+                star
+            });
             let mut hit_map = HitMap::new();
             hit_map.push(active_rect, HitTarget::TapCollapsed);
 
@@ -383,6 +696,7 @@ impl HudScene {
                 rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: false,
+                gpu_star_overlay,
             };
         }
 
@@ -489,8 +803,9 @@ impl HudScene {
                         )
                     },
                 );
-                if let Some(bg) = notch_meniscus_path(local_rect, cur_shoulder, cur_bottom_r) {
-                    fill_solid(&mut pixmap, &bg, Rgba::black(panel_alpha), scale);
+                let shell_path = notch_meniscus_path(local_rect, cur_shoulder, cur_bottom_r);
+                if let Some(ref bg) = shell_path {
+                    fill_solid(&mut pixmap, bg, Rgba::black(panel_alpha), scale);
                 }
                 let rim_col = if peek_glow > 0.05 {
                     Rgba::new(0.51, 0.69, 1.00, 0.32 + 0.46 * peek_glow)
@@ -516,8 +831,9 @@ impl HudScene {
                 if 1.0 - header_cross > 0.02 {
                     let mut b_ctx = beacon_ctx;
                     b_ctx.alpha_mul = panel_alpha * (1.0 - header_cross);
+                    b_ctx.draw_backdrop = false;
                     let top_bar = RectF::new(local_rect.x, local_rect.y, local_rect.width, bh);
-                    draw_beacon(
+                    draw_beacon_with_overlay(
                         &mut pixmap,
                         HudCollapsedStyle::E05,
                         top_bar,
@@ -527,17 +843,22 @@ impl HudScene {
                     );
                 }
                 if card_alpha > 0.02 {
-                    let mut e_ctx = exp_ctx_base;
-                    e_ctx.alpha_mul = panel_alpha * card_alpha;
-                    e_ctx.content_alpha = card_alpha;
-                    e_ctx.interactive = input.is_expanded;
-                    e_ctx.draw_backdrop = false;
-                    draw_expanded(
+                    let content_x = local_rect.mid_x() - exp_dims.width * 0.5;
+                    let content_y = local_rect.y;
+                    composite_expanded_cached(
                         &mut pixmap,
-                        local_rect,
-                        (logical_bounds.x, logical_bounds.y),
-                        &e_ctx,
                         text,
+                        morph_cache,
+                        &exp_ctx_base,
+                        exp_dims,
+                        content_x,
+                        content_y,
+                        (logical_bounds.x, logical_bounds.y),
+                        shell_path.as_ref(),
+                        panel_alpha * card_alpha,
+                        false,
+                        (0.0, 0.0, 0.0, 0.0),
+                        input.is_expanded,
                         &mut hit_map,
                         scale,
                     );
@@ -556,6 +877,7 @@ impl HudScene {
                 rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: true,
+                gpu_star_overlay: None,
             };
         }
 
@@ -601,10 +923,11 @@ impl HudScene {
                     3.0 + 6.0 * p01,
                     |e| build_rounded_rect_path(local_rect.inset(-e, -e), cur_r + e),
                 );
-                if let Some(bg) = build_rounded_rect_path(local_rect, cur_r) {
+                let shell_path = build_rounded_rect_path(local_rect, cur_r);
+                if let Some(ref bg) = shell_path {
                     fill_solid(
                         &mut pixmap,
-                        &bg,
+                        bg,
                         Rgba::new(0.025, 0.035, 0.06, panel_alpha),
                         scale,
                     );
@@ -632,13 +955,14 @@ impl HudScene {
                 if 1.0 - cross_out > 0.02 {
                     let mut b_ctx = beacon_ctx;
                     b_ctx.alpha_mul = panel_alpha * (1.0 - cross_out);
+                    b_ctx.draw_backdrop = false;
                     let pill_y = if is_bottom {
                         local_rect.max_y() - bh
                     } else {
                         local_rect.y
                     };
                     let pill_rect = RectF::new(local_rect.mid_x() - bw * 0.5, pill_y, bw, bh);
-                    draw_beacon(
+                    draw_beacon_with_overlay(
                         &mut pixmap,
                         HudCollapsedStyle::Island,
                         pill_rect,
@@ -648,17 +972,26 @@ impl HudScene {
                     );
                 }
                 if cross_in > 0.02 {
-                    let mut e_ctx = exp_ctx_base;
-                    e_ctx.alpha_mul = panel_alpha * cross_in;
-                    e_ctx.content_alpha = cross_in;
-                    e_ctx.interactive = input.is_expanded;
-                    e_ctx.draw_backdrop = false;
-                    draw_expanded(
+                    let content_x = local_rect.mid_x() - exp_dims.width * 0.5;
+                    let content_y = if is_bottom {
+                        local_rect.max_y() - exp_dims.height
+                    } else {
+                        local_rect.y
+                    };
+                    composite_expanded_cached(
                         &mut pixmap,
-                        local_rect,
-                        (logical_bounds.x, logical_bounds.y),
-                        &e_ctx,
                         text,
+                        morph_cache,
+                        &exp_ctx_base,
+                        exp_dims,
+                        content_x,
+                        content_y,
+                        (logical_bounds.x, logical_bounds.y),
+                        shell_path.as_ref(),
+                        panel_alpha * cross_in,
+                        false,
+                        (0.0, 0.0, 0.0, 0.0),
+                        input.is_expanded,
                         &mut hit_map,
                         scale,
                     );
@@ -677,6 +1010,7 @@ impl HudScene {
                 rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: true,
+                gpu_star_overlay: None,
             };
         }
 
@@ -733,7 +1067,7 @@ impl HudScene {
                 beacon_canvas.width,
                 beacon_canvas.height,
             );
-            draw_beacon(
+            draw_beacon_with_overlay(
                 &mut pixmap,
                 collapsed_style,
                 local_bcn,
@@ -745,22 +1079,22 @@ impl HudScene {
 
             if card_alpha > 0.02 {
                 let slide_y = (if is_bottom { 12.0 } else { -12.0 }) * (1.0 - h_p.min(1.0));
-                let local_exp = RectF::new(
-                    exp_canvas.x - logical_bounds.x,
-                    exp_canvas.y - logical_bounds.y + slide_y,
-                    exp_canvas.width,
-                    exp_canvas.height,
-                );
-                let mut e_ctx = exp_ctx_base;
-                e_ctx.alpha_mul = panel_alpha * card_alpha;
-                e_ctx.content_alpha = card_alpha;
-                e_ctx.interactive = input.is_expanded;
-                draw_expanded(
+                let local_exp_x = exp_canvas.x - logical_bounds.x;
+                let local_exp_y = exp_canvas.y - logical_bounds.y + slide_y;
+                composite_expanded_cached(
                     &mut pixmap,
-                    local_exp,
-                    (logical_bounds.x, logical_bounds.y),
-                    &e_ctx,
                     text,
+                    morph_cache,
+                    &exp_ctx_base,
+                    exp_dims,
+                    local_exp_x,
+                    local_exp_y,
+                    (logical_bounds.x, logical_bounds.y),
+                    None,
+                    panel_alpha * card_alpha,
+                    true,
+                    (18.0, 14.0, 18.0, 22.0),
+                    input.is_expanded,
                     &mut hit_map,
                     scale,
                 );
@@ -775,6 +1109,7 @@ impl HudScene {
                 rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: true,
+                gpu_star_overlay: None,
             };
         }
 
@@ -801,22 +1136,22 @@ impl HudScene {
 
             if card_alpha > 0.02 {
                 let slide_y = (if is_bottom { 10.0 } else { -10.0 }) * (1.0 - h_p.min(1.0));
-                let local_exp = RectF::new(
-                    exp_canvas.x - logical_bounds.x,
-                    exp_canvas.y - logical_bounds.y + slide_y,
-                    exp_canvas.width,
-                    exp_canvas.height,
-                );
-                let mut e_ctx = exp_ctx_base;
-                e_ctx.alpha_mul = panel_alpha * card_alpha;
-                e_ctx.content_alpha = card_alpha;
-                e_ctx.interactive = input.is_expanded;
-                draw_expanded(
+                let local_exp_x = exp_canvas.x - logical_bounds.x;
+                let local_exp_y = exp_canvas.y - logical_bounds.y + slide_y;
+                composite_expanded_cached(
                     &mut pixmap,
-                    local_exp,
-                    (logical_bounds.x, logical_bounds.y),
-                    &e_ctx,
                     text,
+                    morph_cache,
+                    &exp_ctx_base,
+                    exp_dims,
+                    local_exp_x,
+                    local_exp_y,
+                    (logical_bounds.x, logical_bounds.y),
+                    None,
+                    panel_alpha * card_alpha,
+                    true,
+                    (18.0, 14.0, 18.0, 22.0),
+                    input.is_expanded,
                     &mut hit_map,
                     scale,
                 );
@@ -830,7 +1165,7 @@ impl HudScene {
                     bcn_canvas.width,
                     bcn_canvas.height,
                 );
-                draw_beacon(&mut pixmap, collapsed_style, local_bcn, &b_ctx, text, scale);
+                draw_beacon_with_overlay(&mut pixmap, collapsed_style, local_bcn, &b_ctx, text, scale);
                 if !input.is_expanded {
                     hit_map.push(bcn_canvas, HitTarget::TapCollapsed);
                 }
@@ -845,6 +1180,7 @@ impl HudScene {
                 rgba_pixels: Arc::new(pixmap.take()),
                 hit_map,
                 expanded_rendered: true,
+                gpu_star_overlay: None,
             };
         }
 
@@ -885,6 +1221,7 @@ impl HudScene {
             };
             let cur_r = collapsed_r + (expanded_r - collapsed_r) * w_p.min(1.0);
 
+            let shell_path = build_rounded_rect_path(local_rect, cur_r);
             if shell_alpha > 0.02 {
                 draw_soft_shadow(
                     &mut pixmap,
@@ -895,12 +1232,12 @@ impl HudScene {
                     2.5 + 6.0 * p01,
                     |e| build_rounded_rect_path(local_rect.inset(-e, -e), cur_r + e),
                 );
-                if let Some(bg) = build_rounded_rect_path(local_rect, cur_r) {
+                if let Some(ref bg) = shell_path {
                     if style_mode == HudStyleMode::Aurora {
                         draw_living_aurora_mesh(
                             &mut pixmap,
                             local_rect,
-                            &bg,
+                            bg,
                             active_count > 0,
                             input.anim_time_secs,
                             (0.68 + 0.26 * norm_op) * panel_alpha * shell_alpha,
@@ -910,7 +1247,7 @@ impl HudScene {
                         let glow_a = if palette.is_light { 0.16 } else { 0.13 };
                         fill_vector_glass(
                             &mut pixmap,
-                            &bg,
+                            bg,
                             local_rect,
                             palette.glass_gradient,
                             palette.is_light,
@@ -950,17 +1287,36 @@ impl HudScene {
             }
 
             if card_alpha > 0.02 {
-                let mut e_ctx = exp_ctx_base;
-                e_ctx.alpha_mul = panel_alpha * card_alpha;
-                e_ctx.content_alpha = card_alpha;
-                e_ctx.interactive = input.is_expanded;
-                e_ctx.draw_backdrop = shell_alpha <= 0.02;
-                draw_expanded(
+                let content_x = match h_zone {
+                    HorizontalZone::Left => local_rect.x,
+                    HorizontalZone::Center => local_rect.mid_x() - exp_dims.width * 0.5,
+                    HorizontalZone::Right => local_rect.max_x() - exp_dims.width,
+                };
+                let content_y = if is_bottom {
+                    local_rect.max_y() - exp_dims.height
+                } else {
+                    local_rect.y
+                };
+                let draw_bg = shell_alpha <= 0.02;
+                let pad = if draw_bg {
+                    (18.0, 14.0, 18.0, 22.0)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                composite_expanded_cached(
                     &mut pixmap,
-                    local_rect,
-                    (logical_bounds.x, logical_bounds.y),
-                    &e_ctx,
                     text,
+                    morph_cache,
+                    &exp_ctx_base,
+                    exp_dims,
+                    content_x,
+                    content_y,
+                    (logical_bounds.x, logical_bounds.y),
+                    if draw_bg { None } else { shell_path.as_ref() },
+                    panel_alpha * card_alpha,
+                    draw_bg,
+                    pad,
+                    input.is_expanded,
                     &mut hit_map,
                     scale,
                 );
@@ -985,7 +1341,7 @@ impl HudScene {
                 } else {
                     local_rect.y
                 };
-                draw_beacon(
+                draw_beacon_with_overlay(
                     &mut pixmap,
                     collapsed_style,
                     RectF::new(bcn_x, bcn_y, bw, bh),
@@ -1009,6 +1365,7 @@ impl HudScene {
             rgba_pixels: Arc::new(pixmap.take()),
             hit_map,
             expanded_rendered: true,
+            gpu_star_overlay: None,
         }
     }
 }

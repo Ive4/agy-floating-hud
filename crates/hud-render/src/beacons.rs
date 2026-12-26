@@ -18,6 +18,7 @@ use crate::shapes::{
     draw_stage_milestone_capsules, draw_starburst, measure_stage_milestone_capsules,
     notch_meniscus_path, notch_meniscus_rim_path,
 };
+use crate::scene::GpuStarOverlay;
 use crate::text::{FontStyle, TextAlign, TextEngine};
 
 /// Shared rendering inputs for any collapsed beacon.
@@ -40,6 +41,8 @@ pub struct BeaconRenderContext<'a> {
     pub is_hover_arming: bool,
     pub notch: NotchScreenMetrics,
     pub alpha_mul: f32,
+    pub draw_backdrop: bool,
+    pub skip_active_star: bool,
 }
 
 /// Computes exact logical `(width, height)` for any of the 12 collapsed styles.
@@ -166,22 +169,65 @@ pub fn draw_beacon(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let _ = draw_beacon_with_overlay(pixmap, style, rect, ctx, text, scale);
+}
+
+/// Renders the chosen collapsed style and optionally returns a GPU starburst overlay descriptor
+/// in pixmap-local logical coordinates when `ctx.skip_active_star` is enabled.
+pub(crate) fn draw_beacon_with_overlay(
+    pixmap: &mut Pixmap,
+    style: HudCollapsedStyle,
+    rect: RectF,
+    ctx: &BeaconRenderContext<'_>,
+    text: &mut TextEngine,
+    scale: f32,
+) -> Option<GpuStarOverlay> {
     if ctx.alpha_mul <= 0.002 {
-        return;
+        return None;
     }
     match style {
         HudCollapsedStyle::E05 => draw_e05_notch_wings(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::Island => draw_island_pill(pixmap, rect, ctx, text, scale),
+        HudCollapsedStyle::Island => {
+            draw_island_pill(pixmap, rect, ctx, text, scale);
+            None
+        }
         HudCollapsedStyle::E01 => draw_e01_twin_pods(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::E02 => draw_e02_dual_ring_watch(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::E03 => draw_e03_hourglass_totem(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::E04 => draw_e04_galaxy_orb(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::E06 => draw_e06_blade_rack(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::E07 => draw_e07_macro_pad(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::E08 => draw_e08_sonar_scope(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::E09 => draw_e09_bead_cluster(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::E10 => draw_e10_ledger_bar(pixmap, rect, ctx, text, scale),
-        HudCollapsedStyle::Capsule => draw_classic_capsule(pixmap, rect, ctx, text, scale),
+        HudCollapsedStyle::E02 => {
+            draw_e02_dual_ring_watch(pixmap, rect, ctx, text, scale);
+            None
+        }
+        HudCollapsedStyle::E03 => {
+            draw_e03_hourglass_totem(pixmap, rect, ctx, text, scale);
+            None
+        }
+        HudCollapsedStyle::E04 => {
+            draw_e04_galaxy_orb(pixmap, rect, ctx, text, scale);
+            None
+        }
+        HudCollapsedStyle::E06 => {
+            draw_e06_blade_rack(pixmap, rect, ctx, text, scale);
+            None
+        }
+        HudCollapsedStyle::E07 => {
+            draw_e07_macro_pad(pixmap, rect, ctx, text, scale);
+            None
+        }
+        HudCollapsedStyle::E08 => {
+            draw_e08_sonar_scope(pixmap, rect, ctx, text, scale);
+            None
+        }
+        HudCollapsedStyle::E09 => {
+            draw_e09_bead_cluster(pixmap, rect, ctx, text, scale);
+            None
+        }
+        HudCollapsedStyle::E10 => {
+            draw_e10_ledger_bar(pixmap, rect, ctx, text, scale);
+            None
+        }
+        HudCollapsedStyle::Capsule => {
+            draw_classic_capsule(pixmap, rect, ctx, text, scale);
+            None
+        }
     }
 }
 
@@ -259,7 +305,7 @@ fn draw_e05_notch_wings(
     ctx: &BeaconRenderContext<'_>,
     text: &mut TextEngine,
     scale: f32,
-) {
+) -> Option<GpuStarOverlay> {
     let shoulder = 10.0f32;
     let bottom_r = 14.0f32;
     let active = ctx.active_count;
@@ -268,70 +314,72 @@ fn draw_e05_notch_wings(
     let arming = ctx.is_hover_arming;
     let cosmos = ThemePalette::for_theme(HudTheme::Cosmos);
 
-    if arming {
-        draw_soft_shadow(
-            pixmap,
-            scale,
-            Rgba::new(0.45, 0.64, 1.00, 0.45 * ctx.alpha_mul),
-            6.0,
-            0.0,
-            2.0,
-            |e| {
-                notch_meniscus_path(
-                    RectF::new(
-                        rect.x - e * 0.5,
-                        rect.y,
-                        rect.width + e,
-                        rect.height + e * 0.6,
-                    ),
-                    shoulder,
-                    bottom_r,
-                )
-            },
-        );
-    } else {
-        draw_soft_shadow(
-            pixmap,
-            scale,
-            Rgba::black(0.22 * ctx.alpha_mul),
-            5.0,
-            0.0,
-            2.0,
-            |e| {
-                notch_meniscus_path(
-                    RectF::new(
-                        rect.x - e * 0.5,
-                        rect.y,
-                        rect.width + e,
-                        rect.height + e * 0.6,
-                    ),
-                    shoulder,
-                    bottom_r,
-                )
-            },
-        );
-    }
+    if ctx.draw_backdrop {
+        if arming {
+            draw_soft_shadow(
+                pixmap,
+                scale,
+                Rgba::new(0.45, 0.64, 1.00, 0.45 * ctx.alpha_mul),
+                6.0,
+                0.0,
+                2.0,
+                |e| {
+                    notch_meniscus_path(
+                        RectF::new(
+                            rect.x - e * 0.5,
+                            rect.y,
+                            rect.width + e,
+                            rect.height + e * 0.6,
+                        ),
+                        shoulder,
+                        bottom_r,
+                    )
+                },
+            );
+        } else {
+            draw_soft_shadow(
+                pixmap,
+                scale,
+                Rgba::black(0.22 * ctx.alpha_mul),
+                5.0,
+                0.0,
+                2.0,
+                |e| {
+                    notch_meniscus_path(
+                        RectF::new(
+                            rect.x - e * 0.5,
+                            rect.y,
+                            rect.width + e,
+                            rect.height + e * 0.6,
+                        ),
+                        shoulder,
+                        bottom_r,
+                    )
+                },
+            );
+        }
 
-    if let Some(bg_path) = notch_meniscus_path(rect, shoulder, bottom_r) {
-        fill_solid(pixmap, &bg_path, Rgba::black(ctx.alpha_mul), scale);
-    }
+        if let Some(bg_path) = notch_meniscus_path(rect, shoulder, bottom_r) {
+            fill_solid(pixmap, &bg_path, Rgba::black(ctx.alpha_mul), scale);
+        }
 
-    let rim_color = if arming {
-        Rgba::new(0.51, 0.69, 1.00, 0.76)
-    } else if waiting {
-        Rgba::new(1.00, 0.78, 0.22, 0.66)
-    } else {
-        Rgba::white(0.17)
-    };
-    if let Some(rim_path) = notch_meniscus_rim_path(rect.inset(0.45, 0.0), shoulder, bottom_r) {
-        stroke_solid(
-            pixmap,
-            &rim_path,
-            rim_color.mul_alpha(ctx.alpha_mul),
-            if arming { 1.25 } else { 0.90 },
-            LineCap::Round,
-            scale,
-        );
+        let rim_color = if arming {
+            Rgba::new(0.51, 0.69, 1.00, 0.76)
+        } else if waiting {
+            Rgba::new(1.00, 0.78, 0.22, 0.66)
+        } else {
+            Rgba::white(0.17)
+        };
+        if let Some(rim_path) = notch_meniscus_rim_path(rect.inset(0.45, 0.0), shoulder, bottom_r) {
+            stroke_solid(
+                pixmap,
+                &rim_path,
+                rim_color.mul_alpha(ctx.alpha_mul),
+                if arming { 1.25 } else { 0.90 },
+                LineCap::Round,
+                scale,
+            );
+        }
     }
 
     let body_x = rect.x + shoulder;
@@ -352,24 +400,34 @@ fn draw_e05_notch_wings(
         Rgba::white(0.48)
     };
 
+    let mut star_overlay = None;
     if ctx.notch.has_hardware_notch {
         let notch_bridge_w = ((ctx.notch.notch_width + 8.0) / 2.0).ceil() * 2.0;
         let side_w = ((body_w - notch_bridge_w) * 0.5).max(40.0);
 
         // Left Active Ear
         let left_cx = body_x + 15.0 + 5.75;
-        draw_beacon_mini_active_glyph(
-            pixmap,
-            left_cx,
-            cy,
-            11.5,
-            active > 0,
-            waiting,
-            &cosmos,
-            ctx.anim_time_secs,
-            ctx.alpha_mul,
-            scale,
-        );
+        if active > 0 && !waiting && ctx.skip_active_star {
+            star_overlay = Some(GpuStarOverlay {
+                canvas_cx: left_cx,
+                canvas_cy: cy,
+                size: 11.5,
+                color: cosmos.swatch_color.with_alpha(ctx.alpha_mul),
+            });
+        } else {
+            draw_beacon_mini_active_glyph(
+                pixmap,
+                left_cx,
+                cy,
+                11.5,
+                active > 0,
+                waiting,
+                &cosmos,
+                ctx.anim_time_secs,
+                ctx.alpha_mul,
+                scale,
+            );
+        }
         text.draw_text_centered_y(
             pixmap,
             &active.to_string(),
@@ -437,18 +495,28 @@ fn draw_e05_notch_wings(
             Some(rect),
             scale,
         );
-        draw_beacon_mini_active_glyph(
-            pixmap,
-            left_right - aw - 10.25,
-            cy,
-            11.5,
-            active > 0,
-            waiting,
-            &cosmos,
-            ctx.anim_time_secs,
-            ctx.alpha_mul,
-            scale,
-        );
+        let star_cx = left_right - aw - 10.25;
+        if active > 0 && !waiting && ctx.skip_active_star {
+            star_overlay = Some(GpuStarOverlay {
+                canvas_cx: star_cx,
+                canvas_cy: cy,
+                size: 11.5,
+                color: cosmos.swatch_color.with_alpha(ctx.alpha_mul),
+            });
+        } else {
+            draw_beacon_mini_active_glyph(
+                pixmap,
+                star_cx,
+                cy,
+                11.5,
+                active > 0,
+                waiting,
+                &cosmos,
+                ctx.anim_time_secs,
+                ctx.alpha_mul,
+                scale,
+            );
+        }
 
         // Right done cluster
         let right_left = mid_x + 12.0;
@@ -475,6 +543,7 @@ fn draw_e05_notch_wings(
             scale,
         );
     }
+    star_overlay
 }
 
 /// Island · 悬浮黑曜胶囊 (Obsidian Pill + Starburst + 3-Bar Equalizer + Timer + Emerald Done Pill).
@@ -492,41 +561,43 @@ fn draw_island_pill(
     let emerald_fg = Rgba::rgb(0.36, 0.93, 0.69);
     let cosmos = ThemePalette::for_theme(HudTheme::Cosmos);
 
-    draw_soft_shadow(
-        pixmap,
-        scale,
-        Rgba::black(0.28 * ctx.alpha_mul),
-        6.0,
-        0.0,
-        3.0,
-        |e| capsule_path(rect.inset(-e, -e)),
-    );
-
-    if let Some(pill) = capsule_path(rect) {
-        fill_solid(
+    if ctx.draw_backdrop {
+        draw_soft_shadow(
             pixmap,
-            &pill,
-            Rgba::new(0.025, 0.035, 0.06, ctx.alpha_mul),
             scale,
+            Rgba::black(0.28 * ctx.alpha_mul),
+            6.0,
+            0.0,
+            3.0,
+            |e| capsule_path(rect.inset(-e, -e)),
         );
-    }
 
-    let rim_color = if ctx.is_hover_arming {
-        accent_blue.with_alpha(0.78)
-    } else if waiting {
-        Rgba::new(1.00, 0.78, 0.22, 0.68)
-    } else {
-        Rgba::white(0.20)
-    };
-    if let Some(rim) = capsule_path(rect.inset(0.5, 0.5)) {
-        stroke_solid(
-            pixmap,
-            &rim,
-            rim_color.mul_alpha(ctx.alpha_mul),
-            0.95,
-            LineCap::Round,
-            scale,
-        );
+        if let Some(pill) = capsule_path(rect) {
+            fill_solid(
+                pixmap,
+                &pill,
+                Rgba::new(0.025, 0.035, 0.06, ctx.alpha_mul),
+                scale,
+            );
+        }
+
+        let rim_color = if ctx.is_hover_arming {
+            accent_blue.with_alpha(0.78)
+        } else if waiting {
+            Rgba::new(1.00, 0.78, 0.22, 0.68)
+        } else {
+            Rgba::white(0.20)
+        };
+        if let Some(rim) = capsule_path(rect.inset(0.5, 0.5)) {
+            stroke_solid(
+                pixmap,
+                &rim,
+                rim_color.mul_alpha(ctx.alpha_mul),
+                0.95,
+                LineCap::Round,
+                scale,
+            );
+        }
     }
 
     let cy = rect.mid_y();
@@ -663,7 +734,8 @@ fn draw_e01_twin_pods(
     ctx: &BeaconRenderContext<'_>,
     text: &mut TextEngine,
     scale: f32,
-) {
+) -> Option<GpuStarOverlay> {
+    let mut star_overlay = None;
     let active = ctx.active_count;
     let done = ctx.clearable_count;
     let waiting = ctx.waiting_count > 0;
@@ -700,18 +772,27 @@ fn draw_e01_twin_pods(
         }
 
         let mut ix = left_rect.x + 10.0;
-        draw_beacon_mini_active_glyph(
-            pixmap,
-            ix + 6.0,
-            cy,
-            12.0,
-            active > 0,
-            waiting,
-            &ctx.palette,
-            ctx.anim_time_secs,
-            ctx.alpha_mul,
-            scale,
-        );
+        if active > 0 && !waiting && ctx.skip_active_star {
+            star_overlay = Some(GpuStarOverlay {
+                canvas_cx: ix + 6.0,
+                canvas_cy: cy,
+                size: 12.0,
+                color: ctx.palette.swatch_color.with_alpha(ctx.alpha_mul),
+            });
+        } else {
+            draw_beacon_mini_active_glyph(
+                pixmap,
+                ix + 6.0,
+                cy,
+                12.0,
+                active > 0,
+                waiting,
+                &ctx.palette,
+                ctx.anim_time_secs,
+                ctx.alpha_mul,
+                scale,
+            );
+        }
         ix += 12.0 + 5.5;
 
         if active > 0 {
@@ -810,6 +891,7 @@ fn draw_e01_twin_pods(
             scale,
         );
     }
+    star_overlay
 }
 
 /// E02 · 双环复杂功能方表 (Outer Rotating Active Arc + Inner Emerald Done Ring + ✦/✓ Readout).
