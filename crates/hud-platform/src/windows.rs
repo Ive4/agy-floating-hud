@@ -83,14 +83,14 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 /// Physical-to-logical monitor entry preserving per-monitor DPI without virtual overlap.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct WinMonitorEntry {
     phys_full: RECT,
     scale: f32,
     display: DisplayMetrics,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct WinMonitorMap {
     entries: Vec<WinMonitorEntry>,
 }
